@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use crate::cache::CachedNoteEntry;
 use crate::parser::parse_markdown;
 
 /// Compact generational/slot identifier for an indexed note.
@@ -66,6 +67,8 @@ pub struct NoteRecord {
     pub tags: Vec<String>,
     /// Outgoing wikilinks and embeds parsed from the note.
     pub outgoing_links: Vec<OwnedWikiLink>,
+    /// Normalized YAML frontmatter properties (`(lowercase_key, values)`).
+    pub properties: Vec<(String, Vec<String>)>,
 }
 
 /// An incoming reference from another note to a target [`NoteId`].
@@ -140,6 +143,73 @@ impl NoteIndex {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Hydrates a [`NoteIndex`] in `O(N + E)` time from cached note metadata without
+    /// re-parsing Markdown.
+    ///
+    /// Pass 1 normalizes and deduplicates `rel_path` values, assigns dense [`NoteId`]s,
+    /// and populates all lookup maps (`path_to_id`, stems, aliases, tags).
+    /// Pass 2 resolves all outgoing edges in a single pass with zero `promote_unresolved_for` churn.
+    #[must_use]
+    pub fn from_cache(entries: Vec<CachedNoteEntry>) -> Self {
+        let mut index = Self {
+            entries: Vec::with_capacity(entries.len()),
+            path_to_id: HashMap::with_capacity(entries.len()),
+            ..Self::default()
+        };
+
+        // Pass 1: allocate dense NoteIds and populate all lookup indices.
+        for cached in entries {
+            let norm_path = normalize_path_str(&cached.rel_path);
+            if norm_path.is_empty() || index.path_to_id.contains_key(&norm_path) {
+                continue;
+            }
+            let Ok(raw_id) = u32::try_from(index.entries.len()) else {
+                break;
+            };
+            let id = NoteId(raw_id);
+            let stem = Path::new(&norm_path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&norm_path)
+                .to_string();
+
+            let mut properties = Vec::new();
+            for (raw_key, raw_vals) in cached.properties {
+                merge_property(&mut properties, &raw_key, raw_vals);
+            }
+
+            let record = NoteRecord {
+                id,
+                rel_path: norm_path,
+                stem,
+                title: cached.title,
+                content_hash: cached.content_hash,
+                modified_ns: cached.modified_ns,
+                headings: cached.headings,
+                aliases: cached.aliases,
+                tags: cached.tags,
+                outgoing_links: cached.outgoing_links,
+                properties,
+            };
+
+            index.entries.push(Some(NoteEntry {
+                record,
+                resolved_targets: Vec::new(),
+                unresolved_targets: Vec::new(),
+            }));
+            index.attach_lookup_indices(id);
+        }
+
+        // Pass 2: resolve all outgoing links now that every target lookup map is populated.
+        for idx in 0..index.entries.len() {
+            if let Ok(raw_id) = u32::try_from(idx) {
+                index.attach_outgoing_edges(NoteId(raw_id));
+            }
+        }
+
+        index
     }
 
     /// Returns the number of active notes in the index.
@@ -617,6 +687,7 @@ fn build_note_record(
     let mut tags: Vec<String> = Vec::new();
     let mut seen_tags: HashSet<String> = HashSet::new();
     let mut fm_title: Option<String> = None;
+    let mut properties: Vec<(String, Vec<String>)> = Vec::new();
 
     if let Some(fm) = &parsed.frontmatter {
         for alias in &fm.aliases {
@@ -637,6 +708,15 @@ fn build_note_record(
                     if !t.trim().is_empty() {
                         fm_title = Some(t.trim().to_string());
                     }
+                }
+            }
+            match &entry.value {
+                crate::parser::FrontmatterValue::Scalar(v) => {
+                    merge_property(&mut properties, entry.key, vec![(*v).to_string()]);
+                }
+                crate::parser::FrontmatterValue::List(items) => {
+                    let owned: Vec<String> = items.iter().map(|s| (*s).to_string()).collect();
+                    merge_property(&mut properties, entry.key, owned);
                 }
             }
         }
@@ -678,6 +758,32 @@ fn build_note_record(
         aliases,
         tags,
         outgoing_links,
+        properties,
+    }
+}
+
+fn merge_property(
+    properties: &mut Vec<(String, Vec<String>)>,
+    raw_key: &str,
+    raw_vals: Vec<String>,
+) {
+    let key = raw_key.trim().to_lowercase();
+    if key.is_empty() {
+        return;
+    }
+    let vals: Vec<String> = raw_vals
+        .into_iter()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .collect();
+    if let Some((_, existing)) = properties.iter_mut().find(|(k, _)| k == &key) {
+        for v in vals {
+            if !existing.contains(&v) {
+                existing.push(v);
+            }
+        }
+    } else {
+        properties.push((key, vals));
     }
 }
 
@@ -719,7 +825,8 @@ fn clean_raw_target(raw: &str) -> String {
 }
 
 fn ends_with_md_ignore_case(s: &str) -> bool {
-    s.len() >= 3 && s[s.len() - 3..].eq_ignore_ascii_case(".md")
+    let bytes = s.as_bytes();
+    bytes.len() >= 3 && bytes[bytes.len() - 3..].eq_ignore_ascii_case(b".md")
 }
 
 fn normalize_target_key(raw: &str) -> String {
@@ -922,5 +1029,183 @@ mod tests {
         assert!(idx.remove_note("b.md").is_some());
         assert!(idx.is_empty());
         assert!(idx.unresolved_backlinks_for("a").is_empty());
+    }
+
+    #[test]
+    fn from_cache_matches_upsert_note_and_skips_empty_or_duplicate_paths() {
+        let notes = vec![
+            (
+                "alpha.md",
+                "---\naliases: [Alpha Alias]\ntags: [rust, core]\n---\n# Alpha\nSee [[beta]] and [[missing_note]].\n",
+                100u64,
+            ),
+            (
+                "sub/beta.md",
+                "---\ntags: [graph]\n---\n# Beta\n## Details\nBack to [[alpha]] and ![[alpha#Alpha|Top]].\n",
+                200u64,
+            ),
+            ("other/beta.md", "# Other Beta\nLinks [[Alpha Alias]].\n", 300u64),
+        ];
+
+        let mut expected = NoteIndex::new();
+        for &(path, body, mtime) in &notes {
+            expected.upsert_note(path, body, mtime);
+        }
+
+        let mut cached_entries: Vec<CachedNoteEntry> = expected
+            .iter_notes()
+            .map(|r| CachedNoteEntry {
+                rel_path: r.rel_path.clone(),
+                title: r.title.clone(),
+                content_hash: r.content_hash,
+                modified_ns: r.modified_ns,
+                file_size: 42,
+                headings: r.headings.clone(),
+                aliases: r.aliases.clone(),
+                tags: r.tags.clone(),
+                outgoing_links: r.outgoing_links.clone(),
+                properties: r.properties.clone(),
+            })
+            .collect();
+
+        // Inject crafted empty and duplicate paths that must be skipped without leaving orphan slots.
+        cached_entries.push(CachedNoteEntry {
+            rel_path: "   ".to_string(),
+            title: "Empty".to_string(),
+            content_hash: 0,
+            modified_ns: 0,
+            file_size: 0,
+            headings: vec![],
+            aliases: vec![],
+            tags: vec![],
+            outgoing_links: vec![],
+            properties: vec![],
+        });
+        cached_entries.push(CachedNoteEntry {
+            rel_path: "./alpha.md".to_string(),
+            title: "Duplicate Alpha".to_string(),
+            content_hash: 999,
+            modified_ns: 999,
+            file_size: 999,
+            headings: vec![],
+            aliases: vec![],
+            tags: vec![],
+            outgoing_links: vec![],
+            properties: vec![],
+        });
+
+        let hydrated = NoteIndex::from_cache(cached_entries);
+        assert_eq!(hydrated.len(), expected.len());
+        assert_eq!(hydrated.entries.len(), expected.len());
+
+        for exp_rec in expected.iter_notes() {
+            let hyd_rec = hydrated
+                .note_by_path(&exp_rec.rel_path)
+                .expect("hydrated note must exist");
+            assert_eq!(hyd_rec, exp_rec);
+            assert_eq!(
+                hydrated.backlinks_for(hyd_rec.id),
+                expected.backlinks_for(exp_rec.id)
+            );
+            assert_eq!(
+                hydrated.resolved_targets_for(hyd_rec.id),
+                expected.resolved_targets_for(exp_rec.id)
+            );
+            assert_eq!(
+                hydrated.unresolved_targets_for(hyd_rec.id),
+                expected.unresolved_targets_for(exp_rec.id)
+            );
+        }
+
+        assert_eq!(
+            hydrated.unresolved_backlinks_for("missing_note"),
+            expected.unresolved_backlinks_for("missing_note")
+        );
+        assert_eq!(
+            hydrated.resolve_target("Alpha Alias"),
+            expected.resolve_target("Alpha Alias")
+        );
+        assert_eq!(
+            hydrated.resolve_target("beta"),
+            expected.resolve_target("beta")
+        );
+        assert_eq!(
+            hydrated.notes_with_tag("rust"),
+            expected.notes_with_tag("rust")
+        );
+    }
+
+    #[test]
+    fn frontmatter_properties_normalize_merge_and_hydrate_from_cache() {
+        let mut idx = NoteIndex::new();
+        idx.upsert_note(
+            "spec.md",
+            "---\nStatus: Active\nstatus: review\nOwners: [ Alice , Bob ]\n   : ignored\n---\n# Spec\n",
+            42,
+        );
+        let rec = idx.note_by_path("spec.md").expect("spec.md exists");
+        assert_eq!(
+            rec.properties,
+            vec![
+                (
+                    "status".to_string(),
+                    vec!["Active".to_string(), "review".to_string()]
+                ),
+                (
+                    "owners".to_string(),
+                    vec!["Alice".to_string(), "Bob".to_string()]
+                ),
+            ]
+        );
+
+        let hydrated = NoteIndex::from_cache(vec![CachedNoteEntry {
+            rel_path: "spec.md".to_string(),
+            title: "Spec".to_string(),
+            content_hash: rec.content_hash,
+            modified_ns: 42,
+            file_size: 100,
+            headings: rec.headings.clone(),
+            aliases: rec.aliases.clone(),
+            tags: rec.tags.clone(),
+            outgoing_links: rec.outgoing_links.clone(),
+            properties: vec![
+                ("  STATUS ".to_string(), vec![" Active ".to_string()]),
+                ("status".to_string(), vec!["review".to_string()]),
+                (
+                    "Owners".to_string(),
+                    vec!["Alice".to_string(), "Bob".to_string()],
+                ),
+            ],
+        }]);
+        let hyd_rec = hydrated.note_by_path("spec.md").expect("hydrated");
+        assert_eq!(hyd_rec.properties, rec.properties);
+    }
+
+    #[test]
+    fn multibyte_utf8_wikilink_targets_resolve_without_char_boundary_panic() {
+        let mut idx = NoteIndex::new();
+        let jp_id = match idx.upsert_note("notes/a日本語.md", "# JP Note\n", 1) {
+            UpsertOutcome::Inserted { id } => id,
+            _ => panic!("expected insert"),
+        };
+        let greek_id = match idx.upsert_note("notes/αβ.md", "# Greek Note\n", 1) {
+            UpsertOutcome::Inserted { id } => id,
+            _ => panic!("expected insert"),
+        };
+        let src_id = match idx.upsert_note(
+            "caller.md",
+            "# Caller\nLinks [[a日本語]], [[αβ]], [[🔥]], and [[🔥.MD]].\n",
+            1,
+        ) {
+            UpsertOutcome::Inserted { id } => id,
+            _ => panic!("expected insert"),
+        };
+
+        assert_eq!(idx.resolve_target("a日本語"), Some(jp_id));
+        assert_eq!(idx.resolve_target("αβ"), Some(greek_id));
+        assert_eq!(idx.resolve_target("🔥"), None);
+        assert_eq!(idx.resolve_target("🔥.MD"), None);
+        assert_eq!(idx.unresolved_backlinks_for("🔥"), &[src_id]);
+        assert_eq!(idx.unresolved_backlinks_for("🔥.md"), &[src_id]);
     }
 }

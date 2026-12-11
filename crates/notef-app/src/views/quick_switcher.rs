@@ -391,7 +391,7 @@ fn render_modal_footer(ui: &mut Ui) {
                 let items = [
                     ("Up/Down", "Navigate"),
                     ("Enter", "Open"),
-                    ("Ctrl+Enter", "New Tab"),
+                    ("Ctrl+Enter", "Open in Split"),
                     ("Esc", "Close"),
                 ];
                 for (i, (key, desc)) in items.iter().enumerate() {
@@ -421,14 +421,15 @@ fn render_modal_footer(ui: &mut Ui) {
         .rect_stroke(outer, RADIUS_FOUR, Stroke::NONE, StrokeKind::Inside);
 }
 
-fn action_for_hit(hit: &SearchHit, new_tab: bool) -> UiAction {
+fn action_for_hit(hit: &SearchHit, open_in_split: bool) -> UiAction {
     let line = match &hit.kind {
         SearchHitKind::Heading { line, .. } => Some(*line),
         SearchHitKind::Note | SearchHitKind::Tag { .. } => None,
     };
     UiAction::OpenNote {
         note_id: hit.note_id,
-        new_tab,
+        new_tab: open_in_split,
+        open_in_split,
         line,
     }
 }

@@ -61,6 +61,15 @@ pub enum VaultError {
         /// Human-readable description of the watcher failure.
         reason: String,
     },
+
+    /// A binary vault cache file could not be read, validated, or persisted.
+    #[error("vault cache error at `{path}`: {reason}")]
+    Cache {
+        /// Path of the cache file.
+        path: PathBuf,
+        /// Human-readable explanation of the cache failure.
+        reason: String,
+    },
 }
 
 /// Non-fatal per-file or per-directory issue encountered during a vault scan.

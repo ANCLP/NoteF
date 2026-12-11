@@ -20,7 +20,7 @@ use crate::theme::{
 };
 use crate::views::{
     CenterMode, DeletePromptState, DeleteTarget, ExportModalState, InlineRenameState,
-    NewFolderPromptState, NewNotePromptState, OpenTab, RenameTarget, UiAction,
+    NewFolderPromptState, NewNotePromptState, OpenTab, RenameTarget, SplitContent, UiAction,
 };
 use crate::worker::{NoteSummary, VaultSnapshot};
 
@@ -140,6 +140,7 @@ pub fn render_icon_rail(
     ui: &mut Ui,
     sidebar_open: bool,
     center_mode: CenterMode,
+    split_active: bool,
     quick_switcher_open: bool,
     actions: &mut Vec<UiAction>,
 ) {
@@ -193,6 +194,14 @@ pub fn render_icon_rail(
             };
             actions.push(UiAction::SetCenterMode(next));
         }
+        if rail_button(
+            ui,
+            RailIcon::Split,
+            split_active,
+            "Split Research Pane (Ctrl+Shift+S)",
+        ) {
+            actions.push(UiAction::ToggleSplitPane);
+        }
         if rail_button(ui, RailIcon::NewNote, false, "New Note (Ctrl+N)") {
             actions.push(UiAction::OpenNewNotePrompt);
         }
@@ -211,6 +220,7 @@ enum RailIcon {
     Explorer,
     Search,
     Graph,
+    Split,
     NewNote,
     OpenVault,
 }
@@ -272,6 +282,17 @@ fn paint_rail_icon(painter: &egui::Painter, c: Pos2, icon: RailIcon, color: Colo
             painter.circle_filled(p1, 2.5, color);
             painter.circle_filled(p2, 2.5, color);
             painter.circle_filled(p3, 2.5, color);
+        }
+        RailIcon::Split => {
+            let box_rect = Rect::from_center_size(c, Vec2::new(15.0, 12.0));
+            painter.rect_stroke(box_rect, 2.0, stroke, egui::StrokeKind::Inside);
+            painter.line_segment(
+                [
+                    Pos2::new(c.x, box_rect.top()),
+                    Pos2::new(c.x, box_rect.bottom()),
+                ],
+                stroke,
+            );
         }
         RailIcon::NewNote => {
             let page = Rect::from_center_size(c, Vec2::new(13.0, 15.0));
@@ -817,6 +838,7 @@ fn render_tree_node(
             actions.push(UiAction::OpenNote {
                 note_id: note.id,
                 new_tab: ui.input(|i| i.modifiers.command),
+                open_in_split: false,
                 line: None,
             });
             actions.push(UiAction::SetCenterMode(CenterMode::Editor));
@@ -827,6 +849,7 @@ fn render_tree_node(
                 actions.push(UiAction::OpenNote {
                     note_id: note.id,
                     new_tab: false,
+                    open_in_split: false,
                     line: None,
                 });
                 actions.push(UiAction::SetCenterMode(CenterMode::Editor));
@@ -836,6 +859,17 @@ fn render_tree_node(
                 actions.push(UiAction::OpenNote {
                     note_id: note.id,
                     new_tab: true,
+                    open_in_split: false,
+                    line: None,
+                });
+                actions.push(UiAction::SetCenterMode(CenterMode::Editor));
+                ui.close();
+            }
+            if ui.button("Open in Split").clicked() {
+                actions.push(UiAction::OpenNote {
+                    note_id: note.id,
+                    new_tab: true,
+                    open_in_split: true,
                     line: None,
                 });
                 actions.push(UiAction::SetCenterMode(CenterMode::Editor));
@@ -898,13 +932,15 @@ fn folder_prefixes(dir: &str) -> Vec<String> {
     out
 }
 
-/// Renders the 36px top tab strip + reading/inspector/graph controls.
+/// Renders the 36px top tab strip + reading/inspector/graph/split controls.
 #[allow(clippy::too_many_arguments)]
 pub fn render_tab_strip(
     ui: &mut Ui,
     tabs: &mut [OpenTab],
     active_tab: usize,
+    focused_tab: usize,
     center_mode: CenterMode,
+    split_content: SplitContent,
     inspector_open: bool,
     graph_node_count: usize,
     actions: &mut Vec<UiAction>,
@@ -915,7 +951,7 @@ pub fn render_tab_strip(
 
         if center_mode == CenterMode::Graph {
             let label = format!("Vault Graph ({graph_node_count} nodes)");
-            let resp = draw_tab_item(ui, &label, false, true, false);
+            let resp = draw_tab_item(ui, &label, false, true, false, false);
             if resp.close_clicked {
                 actions.push(UiAction::SetCenterMode(CenterMode::Editor));
             }
@@ -923,12 +959,14 @@ pub fn render_tab_strip(
 
         for (idx, tab) in tabs.iter().enumerate() {
             let is_active = center_mode == CenterMode::Editor && idx == active_tab;
+            let is_split = center_mode == CenterMode::Editor
+                && matches!(split_content, SplitContent::Note(s) if s == idx);
             let file_name = tab
                 .rel_path
                 .rsplit('/')
                 .next()
                 .unwrap_or(tab.rel_path.as_str());
-            let resp = draw_tab_item(ui, file_name, tab.dirty, is_active, true);
+            let resp = draw_tab_item(ui, file_name, tab.dirty, is_active, is_split, true);
             if resp.close_clicked {
                 actions.push(UiAction::CloseTab(idx));
             } else if resp.selected {
@@ -991,7 +1029,7 @@ pub fn render_tab_strip(
 
             ui.add_space(SPACE_XS);
 
-            if let Some(tab) = tabs.get_mut(active_tab) {
+            if let Some(tab) = tabs.get(focused_tab) {
                 let mode_label = if tab.reading_mode { "Edit" } else { "Read" };
                 if ui
                     .add(
@@ -1008,10 +1046,10 @@ pub fn render_tab_strip(
                         .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
                         .corner_radius(RADIUS_FOUR),
                     )
-                    .on_hover_text("Toggle Reading / Edit View")
+                    .on_hover_text("Toggle Reading / Edit View (Ctrl+Shift+R)")
                     .clicked()
                 {
-                    tab.reading_mode = !tab.reading_mode;
+                    actions.push(UiAction::ToggleReadingMode);
                 }
 
                 ui.add_space(SPACE_XS);
@@ -1034,6 +1072,37 @@ pub fn render_tab_strip(
                         note_id: tab.note_id,
                     });
                 }
+            }
+
+            ui.add_space(SPACE_XS);
+
+            let split_active = split_content != SplitContent::None;
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new("Split")
+                            .font(FontId::new(FONT_MONO_SIZE, FontFamily::Monospace))
+                            .color(if split_active {
+                                ACCENT_LINK
+                            } else {
+                                TEXT_SECONDARY
+                            }),
+                    )
+                    .fill(BG_ELEVATED)
+                    .stroke(Stroke::new(
+                        1.0,
+                        if split_active {
+                            BORDER_FOCUS
+                        } else {
+                            BORDER_HAIRLINE
+                        },
+                    ))
+                    .corner_radius(RADIUS_FOUR),
+                )
+                .on_hover_text("Toggle Split Research Pane (Ctrl+Shift+S)")
+                .clicked()
+            {
+                actions.push(UiAction::ToggleSplitPane);
             }
 
             ui.add_space(SPACE_XS);
@@ -1085,18 +1154,25 @@ fn draw_tab_item(
     label: &str,
     dirty: bool,
     active: bool,
+    is_split: bool,
     allow_select: bool,
 ) -> TabHit {
     let galley = ui.painter().layout_no_wrap(
         label.to_string(),
         FontId::new(FONT_CHROME_SIZE, FontFamily::Proportional),
-        if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
+        if active || is_split {
+            TEXT_PRIMARY
+        } else {
+            TEXT_SECONDARY
+        },
     );
     let tab_w = (galley.size().x + 48.0).clamp(110.0, 220.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(tab_w, TAB_BAR_HEIGHT), Sense::click());
 
     let bg = if active {
         BG_CANVAS
+    } else if is_split {
+        BG_ELEVATED
     } else if resp.hovered() {
         BG_HOVER
     } else {
@@ -1111,12 +1187,17 @@ fn draw_tab_item(
     if active {
         let top = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 2.0));
         ui.painter().rect_filled(top, 0.0, BORDER_FOCUS);
+    } else if is_split {
+        let top = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 2.0));
+        ui.painter().rect_filled(top, 0.0, ACCENT_LINK);
     }
 
     let dot_color = if dirty {
         ACCENT_WARN
     } else if active {
         ACCENT_PRIMARY
+    } else if is_split {
+        ACCENT_LINK
     } else {
         TEXT_MUTED
     };
@@ -1165,8 +1246,13 @@ fn draw_tab_item(
     }
 }
 
-/// Renders the collapsible 280px right Document Outline & Linked Mentions inspector.
-pub fn render_inspector_panel(ui: &mut Ui, tab: Option<&OpenTab>, actions: &mut Vec<UiAction>) {
+/// Renders the collapsible 280px right Document Outline, Linked Mentions & Unlinked Mentions inspector.
+pub fn render_inspector_panel(
+    ui: &mut Ui,
+    tab: Option<&OpenTab>,
+    unlinked_mentions_expanded: &mut bool,
+    actions: &mut Vec<UiAction>,
+) {
     ui.set_width(INSPECTOR_WIDTH);
     let Some(tab) = tab else {
         Frame::new()
@@ -1343,11 +1429,176 @@ pub fn render_inspector_panel(ui: &mut Ui, tab: Option<&OpenTab>, actions: &mut 
                                 actions.push(UiAction::OpenNote {
                                     note_id: bl.source_id,
                                     new_tab: ui.input(|i| i.modifiers.command),
+                                    open_in_split: false,
                                     line: Some(bl.line),
                                 });
                                 actions.push(UiAction::SetCenterMode(CenterMode::Editor));
                             }
                             ui.add_space(SPACE_XS);
+                        }
+                    }
+
+                    ui.add_space(SPACE_MD);
+                    ui.separator();
+                    ui.add_space(SPACE_MD);
+
+                    // Unlinked Mentions (collapsible)
+                    ui.horizontal(|ui| {
+                        let arrow = if *unlinked_mentions_expanded { "v" } else { ">" };
+                        let header_resp = ui.add(
+                            egui::Button::new(
+                                RichText::new(format!("{arrow} UNLINKED MENTIONS"))
+                                    .font(FontId::new(11.0, FontFamily::Monospace))
+                                    .color(TEXT_SECONDARY),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE)
+                            .frame(false),
+                        );
+                        if header_resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        if header_resp.clicked() {
+                            *unlinked_mentions_expanded = !*unlinked_mentions_expanded;
+                        }
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            Frame::new()
+                                .fill(BG_ELEVATED)
+                                .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
+                                .corner_radius(RADIUS_FOUR)
+                                .inner_margin(Margin::symmetric(6, 1))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{}", tab.unlinked_mentions.len()))
+                                            .font(FontId::new(
+                                                FONT_MONO_SIZE,
+                                                FontFamily::Monospace,
+                                            ))
+                                            .color(TEXT_MUTED),
+                                    );
+                                });
+                        });
+                    });
+
+                    if *unlinked_mentions_expanded {
+                        ui.add_space(SPACE_SM);
+                        if tab.unlinked_mentions.is_empty() {
+                            ui.label(
+                                RichText::new("No unlinked mentions found.")
+                                    .font(FontId::new(FONT_CHROME_SIZE, FontFamily::Proportional))
+                                    .color(TEXT_MUTED),
+                            );
+                        } else {
+                            for mention in &tab.unlinked_mentions {
+                                Frame::new()
+                                    .fill(BG_ELEVATED)
+                                    .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
+                                    .corner_radius(RADIUS_FOUR)
+                                    .inner_margin(Margin::same(SPACE_SM as i8))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            let name = mention
+                                                .source_rel_path
+                                                .rsplit('/')
+                                                .next()
+                                                .unwrap_or(&mention.source_rel_path);
+                                            let file_btn = ui.add(
+                                                egui::Button::new(
+                                                    RichText::new(name)
+                                                        .font(FontId::new(
+                                                            FONT_CHROME_SIZE,
+                                                            FontFamily::Proportional,
+                                                        ))
+                                                        .color(ACCENT_LINK),
+                                                )
+                                                .fill(Color32::TRANSPARENT)
+                                                .stroke(Stroke::NONE)
+                                                .frame(false),
+                                            );
+                                            if file_btn.hovered() {
+                                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                            }
+                                            if file_btn.clicked() {
+                                                actions.push(UiAction::OpenNote {
+                                                    note_id: mention.source_id,
+                                                    new_tab: ui.input(|i| i.modifiers.command),
+                                                    open_in_split: false,
+                                                    line: Some(mention.line),
+                                                });
+                                                actions.push(UiAction::SetCenterMode(
+                                                    CenterMode::Editor,
+                                                ));
+                                            }
+
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    let link_btn = ui.add(
+                                                        egui::Button::new(
+                                                            RichText::new("Link")
+                                                                .font(FontId::new(
+                                                                    FONT_MONO_SIZE,
+                                                                    FontFamily::Monospace,
+                                                                ))
+                                                                .color(ACCENT_PRIMARY),
+                                                        )
+                                                        .fill(BG_PANEL)
+                                                        .stroke(Stroke::new(1.0, BORDER_FOCUS))
+                                                        .corner_radius(RADIUS_FOUR),
+                                                    );
+                                                    if link_btn.hovered() {
+                                                        ui.ctx().set_cursor_icon(
+                                                            CursorIcon::PointingHand,
+                                                        );
+                                                    }
+                                                    if link_btn
+                                                        .on_hover_text(
+                                                            "Convert prose mention into [[wikilink]]",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        actions.push(
+                                                            UiAction::LinkUnlinkedMention {
+                                                                source_note_id: mention.source_id,
+                                                                target_note_id: tab.note_id,
+                                                                byte_range: mention
+                                                                    .byte_range
+                                                                    .clone(),
+                                                                matched_text: mention
+                                                                    .matched_text
+                                                                    .clone(),
+                                                            },
+                                                        );
+                                                    }
+
+                                                    ui.label(
+                                                        RichText::new(format!("L{}", mention.line))
+                                                            .font(FontId::new(
+                                                                FONT_MONO_SIZE,
+                                                                FontFamily::Monospace,
+                                                            ))
+                                                            .color(TEXT_MUTED),
+                                                    );
+                                                },
+                                            );
+                                        });
+
+                                        if !mention.excerpt.is_empty() {
+                                            ui.add_space(2.0);
+                                            ui.label(
+                                                RichText::new(&mention.excerpt)
+                                                    .font(FontId::new(
+                                                        FONT_MONO_SIZE,
+                                                        FontFamily::Monospace,
+                                                    ))
+                                                    .color(TEXT_SECONDARY),
+                                            );
+                                        }
+                                    });
+                                ui.add_space(SPACE_XS);
+                            }
                         }
                     }
                 });

@@ -347,10 +347,15 @@ fn render_controls_drawer(
     config: &mut GraphConfig,
     actions: &mut Vec<UiAction>,
 ) {
-    let drawer_width = 260.0;
+    let drawer_width = (canvas_rect.width() - SPACE_LG * 2.0).clamp(180.0, 260.0);
+    let top_offset = if canvas_rect.width() < 520.0 {
+        SPACE_LG + 36.0
+    } else {
+        SPACE_LG
+    };
     let pos = Pos2::new(
         (canvas_rect.right() - drawer_width - SPACE_LG).max(canvas_rect.left() + SPACE_LG),
-        canvas_rect.top() + SPACE_LG,
+        canvas_rect.top() + top_offset,
     );
 
     Area::new(Id::unique("graph_controls_drawer"))
@@ -513,7 +518,7 @@ fn render_preview_card(
         return;
     };
 
-    let card_width = 310.0;
+    let card_width = (canvas_rect.width() - SPACE_LG * 2.0).clamp(200.0, 310.0);
     let pos = Pos2::new(
         canvas_rect.left() + SPACE_LG,
         (canvas_rect.bottom() - 185.0).max(canvas_rect.top() + 64.0),
@@ -654,6 +659,7 @@ fn trigger_node_open(node: &crate::graph_sim::GraphNode, actions: &mut Vec<UiAct
                 actions.push(UiAction::OpenNote {
                     note_id: id,
                     new_tab: false,
+                    open_in_split: false,
                     line: None,
                 });
                 actions.push(UiAction::SetCenterMode(crate::views::CenterMode::Editor));
@@ -663,6 +669,7 @@ fn trigger_node_open(node: &crate::graph_sim::GraphNode, actions: &mut Vec<UiAct
             actions.push(UiAction::OpenOrCreateTarget {
                 raw_target: node.label.clone(),
                 new_tab: false,
+                open_in_split: false,
             });
             actions.push(UiAction::SetCenterMode(crate::views::CenterMode::Editor));
         }

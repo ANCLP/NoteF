@@ -114,14 +114,14 @@ pub fn parse_markdown<'a>(input: &'a str) -> ParsedNote<'a> {
     note
 }
 
-struct LineIter<'a> {
+pub(crate) struct LineIter<'a> {
     input: &'a str,
     pos: usize,
     line_num: u32,
 }
 
 impl<'a> LineIter<'a> {
-    fn new(input: &'a str, start_offset: usize, start_line: u32) -> Self {
+    pub(crate) fn new(input: &'a str, start_offset: usize, start_line: u32) -> Self {
         Self {
             input,
             pos: start_offset,
@@ -130,11 +130,11 @@ impl<'a> LineIter<'a> {
     }
 }
 
-struct LineSlice<'a> {
-    clean: &'a str,
-    abs_start: usize,
-    next_pos: usize,
-    line_num: u32,
+pub(crate) struct LineSlice<'a> {
+    pub(crate) clean: &'a str,
+    pub(crate) abs_start: usize,
+    pub(crate) next_pos: usize,
+    pub(crate) line_num: u32,
 }
 
 impl<'a> Iterator for LineIter<'a> {
@@ -167,7 +167,7 @@ impl<'a> Iterator for LineIter<'a> {
     }
 }
 
-fn try_parse_frontmatter<'a>(
+pub(crate) fn try_parse_frontmatter<'a>(
     input: &'a str,
     start_offset: usize,
 ) -> Option<(Frontmatter<'a>, usize, u32)> {
@@ -441,7 +441,7 @@ fn parse_body_lines<'a>(
     }
 }
 
-fn parse_opening_fence(s: &str) -> Option<(u8, usize)> {
+pub(crate) fn parse_opening_fence(s: &str) -> Option<(u8, usize)> {
     let first = *s.as_bytes().first()?;
     if first != b'`' && first != b'~' {
         return None;
@@ -457,7 +457,7 @@ fn parse_opening_fence(s: &str) -> Option<(u8, usize)> {
     Some((first, count))
 }
 
-fn is_closing_fence(s: &str, fence_char: u8, min_len: usize) -> bool {
+pub(crate) fn is_closing_fence(s: &str, fence_char: u8, min_len: usize) -> bool {
     let count = s.bytes().take_while(|&b| b == fence_char).count();
     if count < min_len {
         return false;
@@ -611,7 +611,11 @@ fn scan_inline_line<'a>(
     }
 }
 
-fn find_matching_backticks(bytes: &[u8], mut pos: usize, target_len: usize) -> Option<usize> {
+pub(crate) fn find_matching_backticks(
+    bytes: &[u8],
+    mut pos: usize,
+    target_len: usize,
+) -> Option<usize> {
     while pos < bytes.len() {
         if bytes[pos] == b'`' {
             let run = bytes[pos..].iter().take_while(|&&b| b == b'`').count();
@@ -626,7 +630,7 @@ fn find_matching_backticks(bytes: &[u8], mut pos: usize, target_len: usize) -> O
     None
 }
 
-fn find_wikilink_close(s: &str) -> Option<usize> {
+pub(crate) fn find_wikilink_close(s: &str) -> Option<usize> {
     let bytes = s.as_bytes();
     let mut i = 0usize;
     while i + 1 < bytes.len() {
@@ -699,14 +703,14 @@ fn split_first_unescaped_pipe(s: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn has_valid_tag_boundary(line: &str, hash_idx: usize) -> bool {
+pub(crate) fn has_valid_tag_boundary(line: &str, hash_idx: usize) -> bool {
     match line[..hash_idx].chars().next_back() {
         None => true,
         Some(prev) => !prev.is_alphanumeric() && prev != '/' && prev != '&' && prev != '#',
     }
 }
 
-fn scan_tag_body_len(s: &str) -> usize {
+pub(crate) fn scan_tag_body_len(s: &str) -> usize {
     let mut len = 0usize;
     for (idx, ch) in s.char_indices() {
         if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '/' || ch.is_alphabetic() {

@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use crate::cache::CACHE_DIR_NAME;
 use crate::error::{Result, ScanWarning, VaultError};
 
 /// Default maximum note file size (16 MiB).
@@ -51,6 +52,17 @@ pub struct ScannedNote {
     pub modified_ns: u64,
 }
 
+/// Lightweight metadata for a Markdown note discovered without reading file contents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScannedNoteMeta {
+    /// Forward-slash-normalized vault-relative path (e.g. `"folder/note.md"`).
+    pub rel_path: String,
+    /// Last modification timestamp in nanoseconds since the Unix epoch (0 if unavailable).
+    pub modified_ns: u64,
+    /// File length in bytes reported by filesystem metadata.
+    pub file_size: u64,
+}
+
 /// Output of scanning a vault directory, including non-fatal per-entry warnings.
 #[derive(Debug, Default)]
 pub struct ScanResult {
@@ -59,6 +71,17 @@ pub struct ScanResult {
     /// Discovered vault-relative directories (including empty folders), sorted and deduplicated.
     pub dirs: Vec<String>,
     /// Non-fatal per-file or per-subdirectory issues encountered during scanning.
+    pub warnings: Vec<ScanWarning>,
+}
+
+/// Output of a metadata-only vault scan without opening or reading Markdown files.
+#[derive(Debug, Default)]
+pub struct MetadataScanResult {
+    /// Discovered Markdown note metadata, sorted deterministically by `rel_path`.
+    pub notes: Vec<ScannedNoteMeta>,
+    /// Discovered vault-relative directories (including empty folders), sorted and deduplicated.
+    pub dirs: Vec<String>,
+    /// Non-fatal per-entry traversal issues encountered during scanning.
     pub warnings: Vec<ScanWarning>,
 }
 
@@ -110,6 +133,49 @@ pub fn normalize_rel_path(rel: &Path) -> Result<String> {
 /// Per-file I/O, UTF-8, or size errors are recorded in [`ScanResult::warnings`] so a single
 /// unreadable or malformed file never aborts scanning the rest of the vault.
 pub fn scan_vault(root: &Path, config: &ScanConfig) -> Result<ScanResult> {
+    let mut result = ScanResult::default();
+    walk_vault_entries(
+        root,
+        config,
+        &mut result.dirs,
+        &mut result.warnings,
+        |path, rel_path, meta, warnings| match read_validated_note(path, rel_path, meta, config) {
+            Ok(note) => result.notes.push(note),
+            Err(warning) => warnings.push(warning),
+        },
+    )?;
+
+    result.notes.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    result.dirs.sort();
+    result.dirs.dedup();
+    Ok(result)
+}
+
+/// Iteratively walks `root` collecting only `(rel_path, modified_ns, file_size)` metadata
+/// without opening or reading any Markdown files.
+pub fn scan_vault_metadata(root: &Path, config: &ScanConfig) -> Result<MetadataScanResult> {
+    let mut result = MetadataScanResult::default();
+    walk_vault_entries(
+        root,
+        config,
+        &mut result.dirs,
+        &mut result.warnings,
+        |_path, rel_path, meta, _warnings| {
+            result.notes.push(ScannedNoteMeta {
+                rel_path,
+                modified_ns: modified_ns(meta),
+                file_size: meta.len(),
+            });
+        },
+    )?;
+
+    result.notes.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    result.dirs.sort();
+    result.dirs.dedup();
+    Ok(result)
+}
+
+fn validate_vault_root(root: &Path, config: &ScanConfig) -> Result<()> {
     let root_meta = fs::symlink_metadata(root).map_err(|err| VaultError::InvalidVaultRoot {
         path: root.to_path_buf(),
         reason: err.to_string(),
@@ -139,12 +205,26 @@ pub fn scan_vault(root: &Path, config: &ScanConfig) -> Result<ScanResult> {
         });
     }
 
+    Ok(())
+}
+
+fn walk_vault_entries<F>(
+    root: &Path,
+    config: &ScanConfig,
+    dirs: &mut Vec<String>,
+    warnings: &mut Vec<ScanWarning>,
+    mut on_note: F,
+) -> Result<()>
+where
+    F: FnMut(&Path, String, &fs::Metadata, &mut Vec<ScanWarning>),
+{
+    validate_vault_root(root, config)?;
+
     let root_entries = fs::read_dir(root).map_err(|err| VaultError::InvalidVaultRoot {
         path: root.to_path_buf(),
         reason: err.to_string(),
     })?;
 
-    let mut result = ScanResult::default();
     let mut stack: Vec<PathBuf> = Vec::new();
     let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
 
@@ -160,14 +240,16 @@ pub fn scan_vault(root: &Path, config: &ScanConfig) -> Result<ScanResult> {
         config,
         &mut stack,
         &mut visited_dirs,
-        &mut result,
+        dirs,
+        warnings,
+        &mut on_note,
     );
 
     while let Some(dir) = stack.pop() {
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(err) => {
-                result.warnings.push(ScanWarning {
+                warnings.push(ScanWarning {
                     path: dir.clone(),
                     error: VaultError::Io {
                         path: dir,
@@ -184,29 +266,33 @@ pub fn scan_vault(root: &Path, config: &ScanConfig) -> Result<ScanResult> {
             config,
             &mut stack,
             &mut visited_dirs,
-            &mut result,
+            dirs,
+            warnings,
+            &mut on_note,
         );
     }
 
-    result.notes.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
-    result.dirs.sort();
-    result.dirs.dedup();
-    Ok(result)
+    Ok(())
 }
 
-fn process_dir_entries(
+#[allow(clippy::too_many_arguments)]
+fn process_dir_entries<F>(
     root: &Path,
     entries: fs::ReadDir,
     config: &ScanConfig,
     stack: &mut Vec<PathBuf>,
     visited_dirs: &mut HashSet<PathBuf>,
-    result: &mut ScanResult,
-) {
+    dirs: &mut Vec<String>,
+    warnings: &mut Vec<ScanWarning>,
+    on_note: &mut F,
+) where
+    F: FnMut(&Path, String, &fs::Metadata, &mut Vec<ScanWarning>),
+{
     for entry_res in entries {
         let entry = match entry_res {
             Ok(entry) => entry,
             Err(err) => {
-                result.warnings.push(ScanWarning {
+                warnings.push(ScanWarning {
                     path: root.to_path_buf(),
                     error: VaultError::Io {
                         path: root.to_path_buf(),
@@ -221,7 +307,7 @@ fn process_dir_entries(
         let file_type = match entry.file_type() {
             Ok(ft) => ft,
             Err(err) => {
-                result.warnings.push(ScanWarning {
+                warnings.push(ScanWarning {
                     path: path.clone(),
                     error: VaultError::Io { path, source: err },
                 });
@@ -236,13 +322,16 @@ fn process_dir_entries(
 
         let file_name_os = entry.file_name();
         let Some(file_name) = file_name_os.to_str() else {
-            result.warnings.push(ScanWarning {
+            warnings.push(ScanWarning {
                 path: path.clone(),
                 error: VaultError::InvalidRelativePath { path },
             });
             continue;
         };
 
+        if file_name == CACHE_DIR_NAME {
+            continue;
+        }
         if config.skip_hidden && file_name.starts_with('.') {
             continue;
         }
@@ -251,7 +340,7 @@ fn process_dir_entries(
             match fs::metadata(&path) {
                 Ok(m) => m,
                 Err(err) => {
-                    result.warnings.push(ScanWarning {
+                    warnings.push(ScanWarning {
                         path: path.clone(),
                         error: VaultError::Io { path, source: err },
                     });
@@ -262,7 +351,7 @@ fn process_dir_entries(
             match entry.metadata() {
                 Ok(m) => m,
                 Err(err) => {
-                    result.warnings.push(ScanWarning {
+                    warnings.push(ScanWarning {
                         path: path.clone(),
                         error: VaultError::Io { path, source: err },
                     });
@@ -291,7 +380,7 @@ fn process_dir_entries(
                         }
                     }
                     Err(err) => {
-                        result.warnings.push(ScanWarning {
+                        warnings.push(ScanWarning {
                             path: path.clone(),
                             error: VaultError::Io { path, source: err },
                         });
@@ -302,7 +391,7 @@ fn process_dir_entries(
             let rel = match path.strip_prefix(root) {
                 Ok(rel) => rel,
                 Err(_) => {
-                    result.warnings.push(ScanWarning {
+                    warnings.push(ScanWarning {
                         path: path.clone(),
                         error: VaultError::InvalidRelativePath { path },
                     });
@@ -310,9 +399,9 @@ fn process_dir_entries(
                 }
             };
             match normalize_rel_path(rel) {
-                Ok(rel_dir) => result.dirs.push(rel_dir),
+                Ok(rel_dir) => dirs.push(rel_dir),
                 Err(err) => {
-                    result.warnings.push(ScanWarning {
+                    warnings.push(ScanWarning {
                         path: path.clone(),
                         error: err,
                     });
@@ -330,7 +419,7 @@ fn process_dir_entries(
         let rel = match path.strip_prefix(root) {
             Ok(rel) => rel,
             Err(_) => {
-                result.warnings.push(ScanWarning {
+                warnings.push(ScanWarning {
                     path: path.clone(),
                     error: VaultError::InvalidRelativePath { path },
                 });
@@ -341,7 +430,7 @@ fn process_dir_entries(
         let rel_path = match normalize_rel_path(rel) {
             Ok(p) => p,
             Err(err) => {
-                result.warnings.push(ScanWarning {
+                warnings.push(ScanWarning {
                     path: path.clone(),
                     error: err,
                 });
@@ -349,10 +438,7 @@ fn process_dir_entries(
             }
         };
 
-        match read_validated_note(&path, rel_path, &meta, config) {
-            Ok(note) => result.notes.push(note),
-            Err(warning) => result.warnings.push(warning),
-        }
+        on_note(&path, rel_path, &meta, warnings);
     }
 }
 
@@ -408,7 +494,7 @@ pub(crate) fn is_rel_note_eligible(rel_path: &str, config: &ScanConfig) -> bool 
     }
     let mut segments = rel_path.split('/').peekable();
     while let Some(seg) = segments.next() {
-        if seg.is_empty() || seg == "." || seg == ".." {
+        if seg.is_empty() || seg == "." || seg == ".." || seg == CACHE_DIR_NAME {
             return false;
         }
         if config.skip_hidden && seg.starts_with('.') {
@@ -433,7 +519,7 @@ pub(crate) fn is_rel_dir_eligible(rel_dir: &str, config: &ScanConfig) -> bool {
         return false;
     }
     for seg in trimmed.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." {
+        if seg.is_empty() || seg == "." || seg == ".." || seg == CACHE_DIR_NAME {
             return false;
         }
         if config.skip_hidden && seg.starts_with('.') {
@@ -450,7 +536,7 @@ pub(crate) fn is_rel_dir_eligible(rel_dir: &str, config: &ScanConfig) -> bool {
 /// (path normalization, lexical filters, symlink policy, OS hidden flags, max size, UTF-8).
 ///
 /// Returns `Ok(None)` if the path is invalid, filtered out, or no longer exists on disk.
-pub(crate) fn load_single_note(
+pub fn load_single_note(
     root: &Path,
     rel_path: &str,
     config: &ScanConfig,
@@ -778,6 +864,38 @@ mod tests {
         assert_eq!(res.dirs, vec!["alpha", "alpha/nested_empty", "beta"]);
         assert_eq!(res.notes.len(), 1);
         assert!(res.warnings.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn notef_cache_dir_is_always_skipped_even_when_skip_hidden_is_false() -> std::io::Result<()> {
+        let vault = TempVault::new("notef_excl")?;
+        vault.write(".notef/index.bin", b"NTF1")?;
+        vault.write(".notef/scratch.md", b"# Should never be indexed")?;
+        vault.write(".hidden_note.md", b"# Hidden Note")?;
+        vault.write("sub/visible.md", b"# Visible")?;
+
+        let config = ScanConfig {
+            skip_hidden: false,
+            skip_os_hidden: false,
+            ..ScanConfig::default()
+        };
+
+        let full = scan_vault(&vault.root, &config).map_err(std::io::Error::other)?;
+        let full_paths: Vec<&str> = full.notes.iter().map(|n| n.rel_path.as_str()).collect();
+        assert_eq!(full_paths, vec![".hidden_note.md", "sub/visible.md"]);
+        assert!(!full.dirs.iter().any(|d| d == ".notef"));
+
+        let meta = scan_vault_metadata(&vault.root, &config).map_err(std::io::Error::other)?;
+        let meta_paths: Vec<&str> = meta.notes.iter().map(|n| n.rel_path.as_str()).collect();
+        assert_eq!(meta_paths, vec![".hidden_note.md", "sub/visible.md"]);
+        assert_eq!(meta.dirs, full.dirs);
+        assert_eq!(meta.notes[0].file_size, b"# Hidden Note".len() as u64);
+        assert_eq!(meta.notes[1].file_size, b"# Visible".len() as u64);
+
+        assert!(!is_rel_note_eligible(".notef/scratch.md", &config));
+        assert!(!is_rel_dir_eligible(".notef", &config));
+        assert!(is_rel_note_eligible(".hidden_note.md", &config));
         Ok(())
     }
 }

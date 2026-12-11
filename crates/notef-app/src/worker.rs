@@ -4,9 +4,12 @@
 //! vault root, and an in-memory note text cache so all filesystem scanning, watching,
 //! searching, backlink excerpting, and graph construction stay off the UI thread.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
+use std::io::Write;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -14,15 +17,23 @@ use std::time::{Duration, Instant};
 use egui::Context;
 use notef_core::index::fnv1a_64;
 use notef_core::{
-    apply_vault_events, normalize_rel_path, parse_markdown, scan_vault, FrontmatterValue, NoteId,
-    NoteIndex, NoteRecord, OwnedHeading, ScanConfig, SearchIndex, SearchMode, SearchQuery,
-    SearchResponse, UpsertOutcome, VaultEvent, VaultEventKind, VaultWatcher, WatchConfig,
+    apply_vault_events, convert_unlinked_mention, evaluate_query, extract_notef_query_blocks,
+    find_unlinked_mentions, load_single_note, load_vault_cache, normalize_rel_path, parse_markdown,
+    save_vault_cache, scan_vault, scan_vault_metadata, CachedNoteEntry, FrontmatterValue, NoteId,
+    NoteIndex, NoteRecord, OwnedHeading, QueryError, QueryResult, ScanConfig, SearchIndex,
+    SearchMode, SearchQuery, SearchResponse, UnlinkedMention, UpsertOutcome, VaultCache,
+    VaultEvent, VaultEventKind, VaultWatcher, WatchConfig,
 };
 
 use crate::export::{export_note, ExportFormat};
 use crate::graph_sim::{GraphConfig, GraphSimulation};
 
 const WORKER_POLL_TIMEOUT: Duration = Duration::from_millis(50);
+const HYDRATION_BATCH_SIZE: usize = 64;
+const MAX_LAZY_MENTION_READS: usize = 64;
+const MAX_UNLINKED_MENTIONS: usize = 200;
+
+static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Commands dispatched from the UI thread to [`VaultWorker`].
 #[derive(Debug)]
@@ -37,6 +48,8 @@ pub enum WorkerCommand {
         note_id: NoteId,
         /// Whether to open in a new tab if not already open.
         open_in_new_tab: bool,
+        /// Whether to open in the secondary split pane.
+        open_in_split: bool,
     },
     /// Resolve a `[[wikilink]]` target or create a new `.md` note if unresolved.
     OpenOrCreateTarget {
@@ -44,6 +57,24 @@ pub enum WorkerCommand {
         raw_target: String,
         /// Whether to open in a new tab.
         open_in_new_tab: bool,
+        /// Whether to open in the secondary split pane.
+        open_in_split: bool,
+    },
+    /// Recompute [`NoteDetail`] for an already-open note without stealing tab focus.
+    RefreshNoteDetail {
+        /// Target note ID.
+        note_id: NoteId,
+    },
+    /// Convert an unlinked prose mention in `source_note_id` into a `[[wikilink]]` to `target_note_id`.
+    LinkUnlinkedMention {
+        /// Source note containing the prose mention.
+        source_note_id: NoteId,
+        /// Target note being linked to.
+        target_note_id: NoteId,
+        /// Exact UTF-8 byte range inside the source note.
+        byte_range: Range<usize>,
+        /// Expected matched text at `byte_range` for stale-edit validation.
+        matched_text: String,
     },
     /// Persist edited note text to disk and incrementally re-index.
     SaveNote {
@@ -125,6 +156,15 @@ pub enum WorkerCommand {
         dest_path: PathBuf,
         /// Optional unsaved editor buffer override.
         content_override: Option<String>,
+    },
+    /// Evaluate all `notef-query` blocks in `content` against the worker's [`NoteIndex`].
+    EvaluateQueryBlocks {
+        /// Target note ID whose buffer is being previewed.
+        note_id: NoteId,
+        /// Monotonically increasing UI request ID to discard stale responses.
+        request_id: u64,
+        /// Current Markdown buffer text (may contain unsaved edits).
+        content: String,
     },
     /// Gracefully shut down the worker thread.
     Shutdown,
@@ -314,6 +354,17 @@ pub struct BacklinkPreview {
     pub excerpt: String,
 }
 
+/// Pre-evaluated `notef-query` block attached to a note payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvaluatedQueryBlock {
+    /// Zero-based index of the `notef-query` block in document order.
+    pub block_index: usize,
+    /// Trimmed query source inside the fenced block.
+    pub query_text: String,
+    /// Query evaluation result or structured parse error.
+    pub result: std::result::Result<QueryResult, QueryError>,
+}
+
 /// Full note payload delivered to the editor when opening or refreshing a note.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoteDetail {
@@ -335,6 +386,10 @@ pub struct NoteDetail {
     pub frontmatter_entries: Vec<(String, Vec<String>)>,
     /// Incoming backlink previews with excerpts.
     pub backlinks: Vec<BacklinkPreview>,
+    /// Unlinked prose mentions of this note found across other vault notes.
+    pub unlinked_mentions: Vec<UnlinkedMention>,
+    /// Pre-evaluated `notef-query` blocks inside `content`.
+    pub query_blocks: Vec<EvaluatedQueryBlock>,
 }
 
 /// Events emitted by [`VaultWorker`] to the UI thread.
@@ -345,7 +400,7 @@ pub enum WorkerEvent {
         /// Indexed vault snapshot.
         snapshot: VaultSnapshot,
         /// Optional first note preloaded for immediate display.
-        first_note: Option<NoteDetail>,
+        first_note: Option<Box<NoteDetail>>,
         /// Non-fatal scan warnings formatted for status display.
         warnings: Vec<String>,
     },
@@ -362,7 +417,11 @@ pub enum WorkerEvent {
         detail: NoteDetail,
         /// Whether the UI should open it in a new tab if not already open.
         open_in_new_tab: bool,
+        /// Whether the UI should place it in the secondary split pane.
+        open_in_split: bool,
     },
+    /// Refreshed [`NoteDetail`] emitted without altering active tab or focus.
+    NoteDetailRefreshed(NoteDetail),
     /// Note save succeeded.
     NoteSaved {
         /// Updated note payload.
@@ -417,6 +476,15 @@ pub enum WorkerEvent {
         rel_path: String,
         /// Note IDs that were purged along with the folder.
         deleted_note_ids: Vec<NoteId>,
+    },
+    /// Pre-evaluated `notef-query` blocks for an active note buffer.
+    QueryBlocksEvaluated {
+        /// Target note ID.
+        note_id: NoteId,
+        /// Matching UI request ID.
+        request_id: u64,
+        /// Evaluated query block results in document order.
+        blocks: Vec<EvaluatedQueryBlock>,
     },
     /// Non-blocking informational status message.
     StatusInfo(String),
@@ -493,7 +561,10 @@ struct VaultWorker {
     note_index: NoteIndex,
     search_index: SearchIndex,
     contents: HashMap<NoteId, String>,
+    file_sizes: HashMap<String, u64>,
     folders: BTreeSet<String>,
+    pending_body_hydration: VecDeque<NoteId>,
+    cache_dirty: bool,
     watcher: Option<VaultWatcher>,
 }
 
@@ -512,19 +583,36 @@ impl VaultWorker {
             note_index: NoteIndex::new(),
             search_index: SearchIndex::new(),
             contents: HashMap::new(),
+            file_sizes: HashMap::new(),
             folders: BTreeSet::new(),
+            pending_body_hydration: VecDeque::new(),
+            cache_dirty: false,
             watcher: None,
         }
     }
 
     fn run(&mut self) {
         loop {
+            if !self.pending_body_hydration.is_empty() {
+                while let Ok(cmd) = self.cmd_rx.try_recv() {
+                    if matches!(cmd, WorkerCommand::Shutdown) {
+                        self.persist_cache_if_dirty();
+                        return;
+                    }
+                    self.handle_command(cmd);
+                }
+                self.hydrate_next_batch(HYDRATION_BATCH_SIZE);
+                self.poll_watcher();
+                continue;
+            }
+
             match self.cmd_rx.recv_timeout(WORKER_POLL_TIMEOUT) {
                 Ok(WorkerCommand::Shutdown) => break,
                 Ok(cmd) => {
                     self.handle_command(cmd);
                     while let Ok(next_cmd) = self.cmd_rx.try_recv() {
                         if matches!(next_cmd, WorkerCommand::Shutdown) {
+                            self.persist_cache_if_dirty();
                             return;
                         }
                         self.handle_command(next_cmd);
@@ -535,6 +623,7 @@ impl VaultWorker {
             }
             self.poll_watcher();
         }
+        self.persist_cache_if_dirty();
     }
 
     fn emit(&self, event: WorkerEvent) {
@@ -552,17 +641,31 @@ impl VaultWorker {
             WorkerCommand::LoadNote {
                 note_id,
                 open_in_new_tab,
-            } => self.load_note(note_id, open_in_new_tab),
+                open_in_split,
+            } => self.load_note(note_id, open_in_new_tab, open_in_split),
             WorkerCommand::OpenOrCreateTarget {
                 raw_target,
                 open_in_new_tab,
-            } => self.open_or_create_target(&raw_target, open_in_new_tab),
+                open_in_split,
+            } => self.open_or_create_target(&raw_target, open_in_new_tab, open_in_split),
+            WorkerCommand::RefreshNoteDetail { note_id } => self.refresh_note_detail(note_id),
+            WorkerCommand::LinkUnlinkedMention {
+                source_note_id,
+                target_note_id,
+                byte_range,
+                matched_text,
+            } => self.link_unlinked_mention(
+                source_note_id,
+                target_note_id,
+                byte_range,
+                &matched_text,
+            ),
             WorkerCommand::SaveNote { note_id, content } => self.save_note(note_id, content),
             WorkerCommand::CreateNote {
                 rel_path,
                 initial_content,
                 open_in_new_tab,
-            } => self.create_note(&rel_path, &initial_content, open_in_new_tab),
+            } => self.create_note(&rel_path, &initial_content, open_in_new_tab, false),
             WorkerCommand::Search {
                 request_id,
                 text,
@@ -607,12 +710,32 @@ impl VaultWorker {
                 dest_path,
                 content_override,
             } => self.export_note_to_disk(note_id, format, &dest_path, content_override),
+            WorkerCommand::EvaluateQueryBlocks {
+                note_id,
+                request_id,
+                content,
+            } => {
+                let blocks = self.evaluate_query_blocks_for_markdown(&content);
+                self.emit(WorkerEvent::QueryBlocksEvaluated {
+                    note_id,
+                    request_id,
+                    blocks,
+                });
+            }
             WorkerCommand::Shutdown => {}
         }
     }
 
     fn open_vault(&mut self, root: PathBuf) {
         let started = Instant::now();
+        if let Ok(Some(cache)) = load_vault_cache(&root) {
+            self.open_vault_warm(root, cache, started);
+        } else {
+            self.open_vault_cold(root, started);
+        }
+    }
+
+    fn open_vault_cold(&mut self, root: PathBuf, started: Instant) {
         let scan = match scan_vault(&root, &self.scan_config) {
             Ok(res) => res,
             Err(err) => {
@@ -628,7 +751,10 @@ impl VaultWorker {
         self.note_index = NoteIndex::new();
         self.search_index = SearchIndex::new();
         self.contents.clear();
+        self.file_sizes.clear();
         self.folders.clear();
+        self.pending_body_hydration.clear();
+        self.cache_dirty = false;
 
         for dir in &scan.dirs {
             insert_folder_prefixes(&mut self.folders, dir);
@@ -638,6 +764,7 @@ impl VaultWorker {
             if let Some((parent, _)) = scanned.rel_path.rsplit_once('/') {
                 insert_folder_prefixes(&mut self.folders, parent);
             }
+            let file_size = scanned.content.len() as u64;
             let outcome = self.note_index.upsert_note(
                 &scanned.rel_path,
                 &scanned.content,
@@ -650,6 +777,7 @@ impl VaultWorker {
             };
             if let Some(rec) = self.note_index.get_note(id) {
                 self.search_index.upsert_note(rec, &scanned.content);
+                self.file_sizes.insert(rec.rel_path.clone(), file_size);
             }
             self.contents.insert(id, scanned.content);
         }
@@ -679,18 +807,328 @@ impl VaultWorker {
             warnings.len(),
         );
 
-        let first_note = snapshot
-            .notes
-            .iter()
-            .find(|n| n.rel_path.eq_ignore_ascii_case("readme.md"))
-            .or_else(|| snapshot.notes.first())
-            .and_then(|n| self.build_note_detail(n.id));
+        let first_note = pick_first_note_id(&snapshot)
+            .and_then(|id| self.build_note_detail_with_lazy(id, false))
+            .map(Box::new);
 
         self.emit(WorkerEvent::VaultLoaded {
             snapshot,
             first_note,
             warnings,
         });
+
+        self.persist_cache_now(&root);
+    }
+
+    fn open_vault_warm(&mut self, root: PathBuf, cache: VaultCache, started: Instant) {
+        self.watcher.take();
+        self.contents.clear();
+        self.file_sizes.clear();
+        self.folders.clear();
+        self.pending_body_hydration.clear();
+        self.cache_dirty = false;
+
+        for dir in &cache.dirs {
+            insert_folder_prefixes(&mut self.folders, dir);
+        }
+
+        let mut cached_sizes = HashMap::with_capacity(cache.entries.len());
+        for entry in &cache.entries {
+            if let Ok(norm) = normalize_rel_path(Path::new(&entry.rel_path)) {
+                cached_sizes.entry(norm).or_insert(entry.file_size);
+            }
+        }
+
+        self.note_index = NoteIndex::from_cache(cache.entries);
+        for rec in self.note_index.iter_notes() {
+            if let Some((parent, _)) = rec.rel_path.rsplit_once('/') {
+                insert_folder_prefixes(&mut self.folders, parent);
+            }
+            if let Some(&size) = cached_sizes.get(&rec.rel_path) {
+                self.file_sizes.insert(rec.rel_path.clone(), size);
+            }
+        }
+        self.search_index.hydrate_metadata(&self.note_index);
+
+        let mut warnings = Vec::new();
+        let watch_cfg = WatchConfig {
+            scan: self.scan_config.clone(),
+            ..WatchConfig::default()
+        };
+        match VaultWatcher::start(&root, watch_cfg) {
+            Ok(w) => self.watcher = Some(w),
+            Err(err) => warnings.push(format!("Filesystem watcher disabled: {err}")),
+        }
+
+        self.vault_root = Some(root.clone());
+        let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let snapshot = VaultSnapshot::from_index_with_folders(
+            &root,
+            &self.note_index,
+            &self.folders,
+            elapsed_us,
+            warnings.len(),
+        );
+
+        let first_note = pick_first_note_id(&snapshot)
+            .and_then(|id| self.build_note_detail_with_lazy(id, false))
+            .map(Box::new);
+
+        self.emit(WorkerEvent::VaultLoaded {
+            snapshot,
+            first_note,
+            warnings,
+        });
+
+        self.reconcile_warm_vault(&root);
+    }
+
+    fn reconcile_warm_vault(&mut self, root: &Path) {
+        let started = Instant::now();
+        let Ok(meta_scan) = scan_vault_metadata(root, &self.scan_config) else {
+            return;
+        };
+
+        let mut disk_notes: HashMap<&str, (u64, u64)> =
+            HashMap::with_capacity(meta_scan.notes.len());
+        for meta in &meta_scan.notes {
+            disk_notes.insert(meta.rel_path.as_str(), (meta.modified_ns, meta.file_size));
+        }
+
+        let mut ui_changed = false;
+        let mut metadata_changed = false;
+        let mut updated_ids: Vec<NoteId> = Vec::new();
+
+        // 1. Prune notes deleted while the app was closed.
+        let deleted_paths: Vec<String> = self
+            .note_index
+            .iter_notes()
+            .filter(|rec| !disk_notes.contains_key(rec.rel_path.as_str()))
+            .map(|rec| rec.rel_path.clone())
+            .collect();
+        for rel_path in deleted_paths {
+            if let Some(removed) = self.note_index.remove_note(&rel_path) {
+                self.search_index.remove_note(removed.id);
+                self.contents.remove(&removed.id);
+                self.file_sizes.remove(&rel_path);
+                ui_changed = true;
+                metadata_changed = true;
+            }
+        }
+
+        // 2. Reconcile new or metadata-changed notes and queue unchanged notes for background body hydration.
+        for meta in &meta_scan.notes {
+            let existing = self
+                .note_index
+                .note_by_path(&meta.rel_path)
+                .map(|r| (r.id, r.modified_ns));
+            if let Some((id, cached_mtime)) = existing {
+                let cached_size = self.file_sizes.get(&meta.rel_path).copied();
+                if cached_mtime == meta.modified_ns && cached_size == Some(meta.file_size) {
+                    if !self.contents.contains_key(&id) {
+                        self.pending_body_hydration.push_back(id);
+                    }
+                    continue;
+                }
+
+                match load_single_note(root, &meta.rel_path, &self.scan_config) {
+                    Ok(Some(scanned)) => {
+                        let size = scanned.content.len() as u64;
+                        self.file_sizes.insert(scanned.rel_path.clone(), size);
+                        metadata_changed = true;
+
+                        let outcome = self.note_index.upsert_note(
+                            &scanned.rel_path,
+                            &scanned.content,
+                            scanned.modified_ns,
+                        );
+                        let upserted_id = match outcome {
+                            UpsertOutcome::Inserted { id }
+                            | UpsertOutcome::Updated { id }
+                            | UpsertOutcome::Unchanged { id } => id,
+                        };
+                        if let Some(rec) = self.note_index.get_note(upserted_id) {
+                            self.search_index.upsert_note(rec, &scanned.content);
+                        }
+                        self.contents.insert(upserted_id, scanned.content);
+                        if matches!(
+                            outcome,
+                            UpsertOutcome::Inserted { .. } | UpsertOutcome::Updated { .. }
+                        ) {
+                            ui_changed = true;
+                            updated_ids.push(upserted_id);
+                        }
+                    }
+                    Ok(None) => {
+                        if let Some(removed) = self.note_index.remove_note(&meta.rel_path) {
+                            self.search_index.remove_note(removed.id);
+                            self.contents.remove(&removed.id);
+                            self.file_sizes.remove(&meta.rel_path);
+                            ui_changed = true;
+                            metadata_changed = true;
+                        }
+                    }
+                    Err(_) => {}
+                }
+            } else if let Ok(Some(scanned)) =
+                load_single_note(root, &meta.rel_path, &self.scan_config)
+            {
+                let size = scanned.content.len() as u64;
+                self.file_sizes.insert(scanned.rel_path.clone(), size);
+                let outcome = self.note_index.upsert_note(
+                    &scanned.rel_path,
+                    &scanned.content,
+                    scanned.modified_ns,
+                );
+                let inserted_id = match outcome {
+                    UpsertOutcome::Inserted { id }
+                    | UpsertOutcome::Updated { id }
+                    | UpsertOutcome::Unchanged { id } => id,
+                };
+                if let Some(rec) = self.note_index.get_note(inserted_id) {
+                    self.search_index.upsert_note(rec, &scanned.content);
+                }
+                self.contents.insert(inserted_id, scanned.content);
+                ui_changed = true;
+                metadata_changed = true;
+                updated_ids.push(inserted_id);
+            }
+        }
+
+        // 3. Reconcile folder tree against disk directories + note parent folders.
+        let mut reconciled_folders = BTreeSet::new();
+        for dir in &meta_scan.dirs {
+            insert_folder_prefixes(&mut reconciled_folders, dir);
+        }
+        for rec in self.note_index.iter_notes() {
+            if let Some((parent, _)) = rec.rel_path.rsplit_once('/') {
+                insert_folder_prefixes(&mut reconciled_folders, parent);
+            }
+        }
+        if reconciled_folders != self.folders {
+            self.folders = reconciled_folders;
+            ui_changed = true;
+            metadata_changed = true;
+        }
+
+        if ui_changed {
+            let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            let snapshot = VaultSnapshot::from_index_with_folders(
+                root,
+                &self.note_index,
+                &self.folders,
+                elapsed_us,
+                meta_scan.warnings.len(),
+            );
+            let updated_details: Vec<NoteDetail> = updated_ids
+                .into_iter()
+                .filter_map(|id| self.build_note_detail(id))
+                .collect();
+            self.emit(WorkerEvent::VaultUpdated {
+                snapshot,
+                updated_details,
+            });
+        }
+
+        if ui_changed || metadata_changed || self.cache_dirty {
+            self.persist_cache_now(root);
+        }
+    }
+
+    fn hydrate_next_batch(&mut self, batch_size: usize) {
+        if self.vault_root.is_none() {
+            self.pending_body_hydration.clear();
+            return;
+        }
+
+        let mut processed = 0usize;
+        while processed < batch_size {
+            let Some(note_id) = self.pending_body_hydration.pop_front() else {
+                break;
+            };
+            if self.contents.contains_key(&note_id) {
+                continue;
+            }
+            if self.hydrate_note_from_disk(note_id).is_some() {
+                processed += 1;
+            }
+        }
+    }
+
+    fn ensure_note_content(&mut self, note_id: NoteId) -> Option<String> {
+        if let Some(c) = self.contents.get(&note_id) {
+            return Some(c.clone());
+        }
+        self.hydrate_note_from_disk(note_id)
+    }
+
+    fn hydrate_note_from_disk(&mut self, note_id: NoteId) -> Option<String> {
+        let rec = self.note_index.get_note(note_id)?.clone();
+        let root = self.vault_root.as_ref()?.clone();
+        let scanned = match load_single_note(&root, &rec.rel_path, &self.scan_config) {
+            Ok(Some(s)) => s,
+            _ => return None,
+        };
+
+        let size = scanned.content.len() as u64;
+        self.file_sizes.insert(rec.rel_path.clone(), size);
+        let hash = fnv1a_64(scanned.content.as_bytes());
+        if hash != rec.content_hash {
+            self.note_index
+                .upsert_note(&rec.rel_path, &scanned.content, scanned.modified_ns);
+            self.cache_dirty = true;
+        }
+        if let Some(updated_rec) = self.note_index.get_note(note_id) {
+            self.search_index.upsert_note(updated_rec, &scanned.content);
+        }
+        self.contents.insert(note_id, scanned.content.clone());
+        Some(scanned.content)
+    }
+
+    fn build_vault_cache(&self) -> VaultCache {
+        let dirs: Vec<String> = self.folders.iter().cloned().collect();
+        let mut entries: Vec<CachedNoteEntry> = self
+            .note_index
+            .iter_notes()
+            .map(|rec| {
+                let file_size = self
+                    .file_sizes
+                    .get(&rec.rel_path)
+                    .copied()
+                    .or_else(|| self.contents.get(&rec.id).map(|c| c.len() as u64))
+                    .unwrap_or(0);
+                CachedNoteEntry {
+                    rel_path: rec.rel_path.clone(),
+                    title: rec.title.clone(),
+                    content_hash: rec.content_hash,
+                    modified_ns: rec.modified_ns,
+                    file_size,
+                    headings: rec.headings.clone(),
+                    aliases: rec.aliases.clone(),
+                    tags: rec.tags.clone(),
+                    outgoing_links: rec.outgoing_links.clone(),
+                    properties: rec.properties.clone(),
+                }
+            })
+            .collect();
+        entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        VaultCache { dirs, entries }
+    }
+
+    fn persist_cache_now(&mut self, root: &Path) {
+        let cache = self.build_vault_cache();
+        if save_vault_cache(root, &cache).is_ok() {
+            self.cache_dirty = false;
+        }
+    }
+
+    fn persist_cache_if_dirty(&mut self) {
+        if !self.cache_dirty {
+            return;
+        }
+        if let Some(root) = self.vault_root.clone() {
+            self.persist_cache_now(&root);
+        }
     }
 
     fn create_demo_vault(&mut self, root: PathBuf) {
@@ -704,11 +1142,12 @@ impl VaultWorker {
         self.open_vault(root);
     }
 
-    fn load_note(&mut self, note_id: NoteId, open_in_new_tab: bool) {
+    fn load_note(&mut self, note_id: NoteId, open_in_new_tab: bool, open_in_split: bool) {
         if let Some(detail) = self.build_note_detail(note_id) {
             self.emit(WorkerEvent::NoteLoaded {
                 detail,
                 open_in_new_tab,
+                open_in_split,
             });
         } else {
             self.emit(WorkerEvent::Error(format!(
@@ -718,13 +1157,24 @@ impl VaultWorker {
         }
     }
 
-    fn open_or_create_target(&mut self, raw_target: &str, open_in_new_tab: bool) {
+    fn refresh_note_detail(&mut self, note_id: NoteId) {
+        if let Some(detail) = self.build_note_detail(note_id) {
+            self.emit(WorkerEvent::NoteDetailRefreshed(detail));
+        }
+    }
+
+    fn open_or_create_target(
+        &mut self,
+        raw_target: &str,
+        open_in_new_tab: bool,
+        open_in_split: bool,
+    ) {
         let trimmed = raw_target.trim();
         if trimmed.is_empty() {
             return;
         }
         if let Some(id) = self.note_index.resolve_target(trimmed) {
-            self.load_note(id, open_in_new_tab);
+            self.load_note(id, open_in_new_tab, open_in_split);
             return;
         }
 
@@ -737,7 +1187,108 @@ impl VaultWorker {
             .and_then(|s| s.to_str())
             .unwrap_or("Untitled");
         let content = format!("# {stem}\n\nCreated from `[[{trimmed}]]`.\n");
-        self.create_note(&rel, &content, open_in_new_tab);
+        self.create_note(&rel, &content, open_in_new_tab, open_in_split);
+    }
+
+    fn link_unlinked_mention(
+        &mut self,
+        source_note_id: NoteId,
+        target_note_id: NoteId,
+        byte_range: Range<usize>,
+        matched_text: &str,
+    ) {
+        let Some(root) = self.vault_root.clone() else {
+            self.emit(WorkerEvent::Error("No active vault opened".to_string()));
+            return;
+        };
+        let Some(src_rec) = self.note_index.get_note(source_note_id).cloned() else {
+            self.emit(WorkerEvent::Error(
+                "Source note is no longer indexed".to_string(),
+            ));
+            self.refresh_note_detail(target_note_id);
+            return;
+        };
+        let Some(target_rec) = self.note_index.get_note(target_note_id).cloned() else {
+            self.emit(WorkerEvent::Error(
+                "Target note is no longer indexed".to_string(),
+            ));
+            return;
+        };
+        let Some(source_content) = self.ensure_note_content(source_note_id) else {
+            self.emit(WorkerEvent::Error(format!(
+                "Failed to read `{}` from disk",
+                src_rec.rel_path
+            )));
+            self.refresh_note_detail(target_note_id);
+            return;
+        };
+
+        let Some(updated_content) =
+            convert_unlinked_mention(&source_content, byte_range, matched_text, &target_rec.stem)
+        else {
+            self.emit(WorkerEvent::Error(format!(
+                "Unlinked mention `{matched_text}` in `{}` is stale because the note changed",
+                src_rec.rel_path
+            )));
+            self.refresh_note_detail(target_note_id);
+            return;
+        };
+
+        let abs_path = join_rel_path(&root, &src_rec.rel_path);
+        if let Err(err) = write_note_atomic(&abs_path, updated_content.as_bytes()) {
+            self.emit(WorkerEvent::Error(format!(
+                "Failed to write `{}`: {err}",
+                src_rec.rel_path
+            )));
+            return;
+        }
+
+        let started = Instant::now();
+        let modified_ns = current_modified_ns(&abs_path);
+        let file_size = updated_content.len() as u64;
+        let outcome = self
+            .note_index
+            .upsert_note(&src_rec.rel_path, &updated_content, modified_ns);
+        let new_source_id = match outcome {
+            UpsertOutcome::Inserted { id }
+            | UpsertOutcome::Updated { id }
+            | UpsertOutcome::Unchanged { id } => id,
+        };
+        if new_source_id != source_note_id {
+            self.contents.remove(&source_note_id);
+        }
+        if let Some(rec) = self.note_index.get_note(new_source_id) {
+            self.search_index.upsert_note(rec, &updated_content);
+        }
+        self.contents.insert(new_source_id, updated_content);
+        self.file_sizes.insert(src_rec.rel_path.clone(), file_size);
+        self.cache_dirty = true;
+
+        let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let snapshot = VaultSnapshot::from_index_with_folders(
+            &root,
+            &self.note_index,
+            &self.folders,
+            elapsed_us,
+            0,
+        );
+        let mut updated_details = Vec::with_capacity(2);
+        if let Some(target_detail) = self.build_note_detail(target_note_id) {
+            updated_details.push(target_detail);
+        }
+        if new_source_id != target_note_id {
+            if let Some(source_detail) = self.build_note_detail(new_source_id) {
+                updated_details.push(source_detail);
+            }
+        }
+        self.emit(WorkerEvent::VaultUpdated {
+            snapshot,
+            updated_details,
+        });
+        self.emit(WorkerEvent::StatusInfo(format!(
+            "Linked `{matched_text}` in `{}` to `[[{}]]`",
+            src_rec.rel_path, target_rec.stem
+        )));
     }
 
     fn save_note(&mut self, note_id: NoteId, content: String) {
@@ -774,6 +1325,7 @@ impl VaultWorker {
 
         let started = Instant::now();
         let modified_ns = current_modified_ns(&abs_path);
+        let file_size = content.len() as u64;
         let outcome = self
             .note_index
             .upsert_note(&rel_path, &content, modified_ns);
@@ -786,6 +1338,8 @@ impl VaultWorker {
             self.search_index.upsert_note(rec, &content);
         }
         self.contents.insert(id, content);
+        self.file_sizes.insert(rel_path.clone(), file_size);
+        self.cache_dirty = true;
         if let Some((parent, _)) = rel_path.rsplit_once('/') {
             insert_folder_prefixes(&mut self.folders, parent);
         }
@@ -810,7 +1364,13 @@ impl VaultWorker {
         }
     }
 
-    fn create_note(&mut self, raw_rel_path: &str, initial_content: &str, open_in_new_tab: bool) {
+    fn create_note(
+        &mut self,
+        raw_rel_path: &str,
+        initial_content: &str,
+        open_in_new_tab: bool,
+        open_in_split: bool,
+    ) {
         let Some(root) = self.vault_root.clone() else {
             self.emit(WorkerEvent::Error(
                 "Open a vault before creating notes".to_string(),
@@ -835,7 +1395,7 @@ impl VaultWorker {
         };
 
         if let Some(existing_id) = self.note_index.id_by_path(&norm_rel) {
-            self.load_note(existing_id, open_in_new_tab);
+            self.load_note(existing_id, open_in_new_tab, open_in_split);
             return;
         }
 
@@ -872,6 +1432,7 @@ impl VaultWorker {
 
         let started = Instant::now();
         let modified_ns = current_modified_ns(&abs_path);
+        let file_size = content_to_write.len() as u64;
         let outcome = self
             .note_index
             .upsert_note(&norm_rel, &content_to_write, modified_ns);
@@ -884,6 +1445,8 @@ impl VaultWorker {
             self.search_index.upsert_note(rec, &content_to_write);
         }
         self.contents.insert(id, content_to_write);
+        self.file_sizes.insert(norm_rel.clone(), file_size);
+        self.cache_dirty = true;
         if let Some((parent, _)) = norm_rel.rsplit_once('/') {
             insert_folder_prefixes(&mut self.folders, parent);
         }
@@ -904,6 +1467,7 @@ impl VaultWorker {
             self.emit(WorkerEvent::NoteLoaded {
                 detail,
                 open_in_new_tab,
+                open_in_split,
             });
         }
     }
@@ -969,6 +1533,20 @@ impl VaultWorker {
             }
         }
 
+        if report.unchanged > 0 {
+            for ev in events {
+                if let VaultEventKind::Upsert { rel_path } = &ev.kind {
+                    if let Some(rec) = self.note_index.note_by_path(rel_path) {
+                        let abs = join_rel_path(root, &rec.rel_path);
+                        if let Ok(meta) = fs::metadata(&abs) {
+                            self.file_sizes.insert(rec.rel_path.clone(), meta.len());
+                        }
+                    }
+                }
+            }
+            self.cache_dirty = true;
+        }
+
         if report.upserted == 0
             && report.removed == 0
             && report.warnings.is_empty()
@@ -979,21 +1557,28 @@ impl VaultWorker {
 
         self.contents
             .retain(|id, _| self.note_index.get_note(*id).is_some());
+        self.file_sizes
+            .retain(|path, _| self.note_index.id_by_path(path).is_some());
+        self.cache_dirty = true;
 
         let mut updated_ids: HashSet<NoteId> = HashSet::new();
         for ev in events {
             if let VaultEventKind::Upsert { rel_path } = &ev.kind {
                 if let Some(rec) = self.note_index.note_by_path(rel_path) {
+                    let abs = join_rel_path(root, &rec.rel_path);
                     let needs_refresh = self
                         .contents
                         .get(&rec.id)
                         .is_none_or(|c| fnv1a_64(c.as_bytes()) != rec.content_hash);
                     if needs_refresh {
-                        let abs = join_rel_path(root, &rec.rel_path);
                         if let Ok(text) = fs::read_to_string(&abs) {
+                            self.file_sizes
+                                .insert(rec.rel_path.clone(), text.len() as u64);
                             self.contents.insert(rec.id, text);
                             updated_ids.insert(rec.id);
                         }
+                    } else if let Ok(meta) = fs::metadata(&abs) {
+                        self.file_sizes.insert(rec.rel_path.clone(), meta.len());
                     }
                 }
             }
@@ -1031,17 +1616,20 @@ impl VaultWorker {
         self.note_index = NoteIndex::new();
         self.search_index = SearchIndex::new();
         self.contents.clear();
+        self.file_sizes.clear();
         self.folders.clear();
+        self.pending_body_hydration.clear();
+        self.cache_dirty = true;
 
         for dir in &scan.dirs {
             insert_folder_prefixes(&mut self.folders, dir);
         }
 
-        let mut updated_details = Vec::new();
         for scanned in scan.notes {
             if let Some((parent, _)) = scanned.rel_path.rsplit_once('/') {
                 insert_folder_prefixes(&mut self.folders, parent);
             }
+            let file_size = scanned.content.len() as u64;
             let outcome = self.note_index.upsert_note(
                 &scanned.rel_path,
                 &scanned.content,
@@ -1054,6 +1642,7 @@ impl VaultWorker {
             };
             if let Some(rec) = self.note_index.get_note(id) {
                 self.search_index.upsert_note(rec, &scanned.content);
+                self.file_sizes.insert(rec.rel_path.clone(), file_size);
             }
             self.contents.insert(id, scanned.content);
         }
@@ -1066,29 +1655,23 @@ impl VaultWorker {
             elapsed_us,
             scan.warnings.len(),
         );
-        for summary in &snapshot.notes {
-            if let Some(detail) = self.build_note_detail(summary.id) {
-                updated_details.push(detail);
-            }
-        }
         self.emit(WorkerEvent::VaultUpdated {
             snapshot,
-            updated_details,
+            updated_details: Vec::new(),
         });
     }
 
     fn build_note_detail(&mut self, note_id: NoteId) -> Option<NoteDetail> {
+        self.build_note_detail_with_lazy(note_id, true)
+    }
+
+    fn build_note_detail_with_lazy(
+        &mut self,
+        note_id: NoteId,
+        allow_lazy_mention_reads: bool,
+    ) -> Option<NoteDetail> {
+        let content = self.ensure_note_content(note_id)?;
         let rec = self.note_index.get_note(note_id)?.clone();
-        let content = match self.contents.get(&note_id) {
-            Some(c) => c.clone(),
-            None => {
-                let root = self.vault_root.as_ref()?;
-                let abs = join_rel_path(root, &rec.rel_path);
-                let loaded = fs::read_to_string(&abs).ok()?;
-                self.contents.insert(note_id, loaded.clone());
-                loaded
-            }
-        };
 
         let parsed = parse_markdown(&content);
         let frontmatter_entries = parsed
@@ -1110,14 +1693,15 @@ impl VaultWorker {
             })
             .unwrap_or_default();
 
-        let mut backlinks = Vec::new();
-        for bref in self.note_index.backlinks_for(note_id) {
+        let backlink_refs = self.note_index.backlinks_for(note_id).to_vec();
+        let mut backlinks = Vec::with_capacity(backlink_refs.len());
+        for bref in backlink_refs {
+            let source_content = self.ensure_note_content(bref.source);
             let Some(src_rec) = self.note_index.get_note(bref.source) else {
                 continue;
             };
-            let excerpt = self
-                .contents
-                .get(&bref.source)
+            let excerpt = source_content
+                .as_deref()
                 .map(|text| extract_line_excerpt(text, bref.line))
                 .unwrap_or_default();
             backlinks.push(BacklinkPreview {
@@ -1134,6 +1718,10 @@ impl VaultWorker {
                 .then_with(|| a.line.cmp(&b.line))
         });
 
+        let unlinked_mentions = self.collect_unlinked_mentions(&rec, allow_lazy_mention_reads);
+
+        let query_blocks = self.evaluate_query_blocks_for_markdown(&content);
+
         Some(NoteDetail {
             id: rec.id,
             rel_path: rec.rel_path,
@@ -1144,7 +1732,71 @@ impl VaultWorker {
             tags: rec.tags,
             frontmatter_entries,
             backlinks,
+            unlinked_mentions,
+            query_blocks,
         })
+    }
+
+    fn collect_unlinked_mentions(
+        &mut self,
+        target: &NoteRecord,
+        allow_lazy_reads: bool,
+    ) -> Vec<UnlinkedMention> {
+        let mut candidates: Vec<(NoteId, String, String)> = self
+            .note_index
+            .iter_notes()
+            .filter(|r| r.id != target.id)
+            .map(|r| (r.id, r.rel_path.clone(), r.title.clone()))
+            .collect();
+        candidates.sort_by(|a, b| a.1.cmp(&b.1));
+
+        let mut mentions = Vec::new();
+        let mut lazy_reads = 0usize;
+
+        for (src_id, src_rel_path, src_title) in candidates {
+            if mentions.len() >= MAX_UNLINKED_MENTIONS {
+                break;
+            }
+
+            let hydrated = if let Some(cached) = self.contents.get(&src_id) {
+                Some(cached.clone())
+            } else if allow_lazy_reads && lazy_reads < MAX_LAZY_MENTION_READS {
+                lazy_reads += 1;
+                self.hydrate_note_from_disk(src_id)
+            } else {
+                None
+            };
+
+            let Some(src_text) = hydrated else {
+                continue;
+            };
+
+            let remaining = MAX_UNLINKED_MENTIONS - mentions.len();
+            let found = find_unlinked_mentions(
+                src_id,
+                &src_rel_path,
+                &src_title,
+                &src_text,
+                target.id,
+                &target.title,
+                &target.stem,
+                &target.aliases,
+            );
+            mentions.extend(found.into_iter().take(remaining));
+        }
+
+        mentions
+    }
+
+    fn evaluate_query_blocks_for_markdown(&self, markdown: &str) -> Vec<EvaluatedQueryBlock> {
+        extract_notef_query_blocks(markdown)
+            .into_iter()
+            .map(|span| EvaluatedQueryBlock {
+                block_index: span.block_index,
+                result: evaluate_query(&self.note_index, &span.query),
+                query_text: span.query,
+            })
+            .collect()
     }
 
     fn rename_note(&mut self, note_id: NoteId, raw_new_rel_path: &str, update_backlinks: bool) {
@@ -1237,9 +1889,11 @@ impl VaultWorker {
         self.note_index.remove_note(&old_rec.rel_path);
         self.search_index.remove_note(note_id);
         self.contents.remove(&note_id);
+        self.file_sizes.remove(&old_rec.rel_path);
 
         let started = Instant::now();
         let modified_ns = current_modified_ns(&new_abs);
+        let file_size = content.len() as u64;
         let outcome = self
             .note_index
             .upsert_note(&norm_new, &content, modified_ns);
@@ -1252,6 +1906,8 @@ impl VaultWorker {
             self.search_index.upsert_note(rec, &content);
         }
         self.contents.insert(new_id, content);
+        self.file_sizes.insert(norm_new.clone(), file_size);
+        self.cache_dirty = true;
         if let Some((parent, _)) = norm_new.rsplit_once('/') {
             insert_folder_prefixes(&mut self.folders, parent);
         }
@@ -1298,6 +1954,7 @@ impl VaultWorker {
                         if let Some(rec) = self.note_index.get_note(updated_src_id) {
                             self.search_index.upsert_note(rec, &rewritten);
                         }
+                        self.file_sizes.insert(src_rel_path, rewritten.len() as u64);
                         self.contents.insert(updated_src_id, rewritten);
                         if !detail_ids.contains(&updated_src_id) {
                             detail_ids.push(updated_src_id);
@@ -1367,6 +2024,8 @@ impl VaultWorker {
         self.note_index.remove_note(&rel_path);
         self.search_index.remove_note(note_id);
         self.contents.remove(&note_id);
+        self.file_sizes.remove(&rel_path);
+        self.cache_dirty = true;
 
         self.emit(WorkerEvent::NoteDeleted { note_id, rel_path });
 
@@ -1437,7 +2096,7 @@ impl VaultWorker {
             }
         };
 
-        self.create_note(&dest_rel, &content, true);
+        self.create_note(&dest_rel, &content, true, false);
     }
 
     fn create_folder(&mut self, raw_rel_path: &str) {
@@ -1464,6 +2123,7 @@ impl VaultWorker {
         }
 
         insert_folder_prefixes(&mut self.folders, &norm);
+        self.cache_dirty = true;
         let snapshot =
             VaultSnapshot::from_index_with_folders(&root, &self.note_index, &self.folders, 0, 0);
         self.emit(WorkerEvent::VaultUpdated {
@@ -1577,8 +2237,10 @@ impl VaultWorker {
             self.note_index.remove_note(&old_note_path);
             self.search_index.remove_note(old_id);
             self.contents.remove(&old_id);
+            self.file_sizes.remove(&old_note_path);
 
             let modified_ns = current_modified_ns(&new_note_abs);
+            let file_size = content.len() as u64;
             let outcome = self
                 .note_index
                 .upsert_note(&new_note_path, &content, modified_ns);
@@ -1590,10 +2252,12 @@ impl VaultWorker {
             if let Some(rec) = self.note_index.get_note(new_id) {
                 self.search_index.upsert_note(rec, &content);
             }
+            self.file_sizes.insert(new_note_path.clone(), file_size);
             self.contents.insert(new_id, content);
             renamed_notes.push((old_id, new_id, old_note_path, new_note_path));
             new_ids.push(new_id);
         }
+        self.cache_dirty = true;
 
         self.emit(WorkerEvent::FolderRenamed {
             old_rel_path: old_norm,
@@ -1649,10 +2313,12 @@ impl VaultWorker {
             if let Some(removed) = self.note_index.remove_note(&path) {
                 self.search_index.remove_note(removed.id);
                 self.contents.remove(&removed.id);
+                self.file_sizes.remove(&path);
                 deleted_note_ids.push(removed.id);
             }
         }
         prune_folder_subtree(&mut self.folders, &norm);
+        self.cache_dirty = true;
 
         self.emit(WorkerEvent::FolderDeleted {
             rel_path: norm,
@@ -1882,6 +2548,15 @@ pub fn rewrite_incoming_wikilinks(
     Some(out)
 }
 
+fn pick_first_note_id(snapshot: &VaultSnapshot) -> Option<NoteId> {
+    snapshot
+        .notes
+        .iter()
+        .find(|n| n.rel_path.eq_ignore_ascii_case("readme.md"))
+        .or_else(|| snapshot.notes.first())
+        .map(|n| n.id)
+}
+
 fn insert_folder_prefixes(set: &mut BTreeSet<String>, dir: &str) {
     let trimmed = dir.trim_matches('/');
     if trimmed.is_empty() {
@@ -1948,6 +2623,33 @@ fn join_rel_path(root: &Path, rel_path: &str) -> PathBuf {
     out
 }
 
+fn write_note_atomic(abs_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = abs_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".notef.note.tmp.{}.{seq}", std::process::id());
+    let tmp_path = parent.join(tmp_name);
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, abs_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
 fn current_modified_ns(path: &Path) -> u64 {
     let Ok(meta) = fs::metadata(path) else {
         return 0;
@@ -1969,7 +2671,7 @@ fn write_demo_vault_files(root: &Path) -> std::io::Result<()> {
     let files: &[(&str, &str)] = &[
         (
             "README.md",
-            "---\ntitle: NoteF Knowledge Workspace\ntags: [notef, rust, workspace]\nupdated: 2m ago\n---\n# NoteF Knowledge Workspace\n\nWelcome to **NoteF**, a local-first Markdown workspace built in pure Rust.\n\n## Core Architecture\n- Explore [[rust-indexing-engine]] and [[zero-copy-parser]] in `Rust-Core/`\n- Inspect [[graph-layout]] and [[ipc-bridge]] in `Architecture/`\n- Check today's log in [[2025-05-14]] or plan [[roadmap-2026]]\n\nUse `Ctrl+K` for sub-millisecond Quick Switcher search, or `Ctrl+G` for the Knowledge Graph.\n",
+            "---\ntitle: NoteF Knowledge Workspace\ntags: [notef, rust, workspace]\nupdated: 2m ago\n---\n# NoteF Knowledge Workspace\n\nWelcome to **NoteF**, a local-first Markdown workspace built in pure Rust.\n\n## Core Architecture\n- Explore [[rust-indexing-engine]] and [[zero-copy-parser]] in `Rust-Core/`\n- Inspect [[graph-layout]] and [[ipc-bridge]] in `Architecture/`\n- Check today's log in [[2025-05-14]] or plan [[roadmap-2026]]\n\n## Live Vault Query\nSwitch to Reading View (`Ctrl+Shift+R`) to render live `notef-query` tables directly from the in-memory index:\n\n```notef-query\ntag:#rust AND NOT folder:Daily/ SORT backlinks DESC LIMIT 5 VIEW table\n```\n\nUse `Ctrl+K` for sub-millisecond Quick Switcher search, or `Ctrl+G` for the Knowledge Graph.\n",
         ),
         (
             "Rust-Core/rust-indexing-engine.md",
@@ -2479,6 +3181,530 @@ mod tests {
         match updated2 {
             WorkerEvent::VaultUpdated { snapshot, .. } => {
                 assert!(snapshot.folders.is_empty());
+            }
+            other => panic!("expected VaultUpdated, got {other:?}"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn warm_cache_startup_clean_reopen_and_lazy_load_with_backlink_excerpts() -> std::io::Result<()>
+    {
+        let temp = TempDir::new("warm_clean")?;
+        fs::create_dir_all(temp.root.join("Notes"))?;
+        fs::write(temp.root.join("README.md"), "# Home\nIndex page\n")?;
+        fs::write(
+            temp.root.join("Notes/alpha.md"),
+            "---\ntags: [rust]\n---\n# Alpha Note\nLinks to [[beta]].\n",
+        )?;
+        fs::write(
+            temp.root.join("Notes/beta.md"),
+            "# Beta Note\nTarget body\n",
+        )?;
+
+        // Cold open writes .notef/index.bin
+        {
+            let handle = VaultWorkerHandle::spawn(None)?;
+            handle
+                .send(WorkerCommand::OpenVault(temp.root.clone()))
+                .map_err(std::io::Error::other)?;
+            match handle
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(std::io::Error::other)?
+            {
+                WorkerEvent::VaultLoaded { snapshot, .. } => {
+                    assert_eq!(snapshot.notes.len(), 3);
+                }
+                other => panic!("expected VaultLoaded, got {other:?}"),
+            }
+            drop(handle);
+        }
+        assert!(notef_core::cache::cache_file_path(&temp.root).is_file());
+
+        // Warm reopen directly on VaultWorker so we can verify immediate VaultLoaded,
+        // zero redundant VaultUpdated when clean, and lazy backlink excerpt hydration.
+        let (_cmd_tx, cmd_rx) = mpsc::channel();
+        let (evt_tx, evt_rx) = mpsc::channel();
+        let mut worker = VaultWorker::new(cmd_rx, evt_tx, None);
+        worker.open_vault(temp.root.clone());
+
+        let loaded = evt_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(std::io::Error::other)?;
+        let snapshot = match loaded {
+            WorkerEvent::VaultLoaded {
+                snapshot,
+                first_note,
+                ..
+            } => {
+                assert_eq!(snapshot.notes.len(), 3);
+                assert_eq!(
+                    first_note.as_ref().map(|n| n.rel_path.as_str()),
+                    Some("README.md")
+                );
+                snapshot
+            }
+            other => panic!("expected VaultLoaded, got {other:?}"),
+        };
+
+        // Clean reopen must NOT emit a redundant VaultUpdated event.
+        assert!(evt_rx.try_recv().is_err());
+        // Only README.md was loaded eagerly for first_note; Notes/alpha.md & Notes/beta.md are still lazy.
+        assert_eq!(worker.contents.len(), 1);
+        assert_eq!(worker.pending_body_hydration.len(), 2);
+
+        // Lazy LoadNote on beta.md must hydrate both beta.md and alpha.md (for its backlink excerpt).
+        let beta_id = snapshot
+            .notes
+            .iter()
+            .find(|n| n.rel_path == "Notes/beta.md")
+            .map(|n| n.id)
+            .ok_or_else(|| std::io::Error::other("beta missing"))?;
+        worker.load_note(beta_id, true, false);
+
+        match evt_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(std::io::Error::other)?
+        {
+            WorkerEvent::NoteLoaded { detail, .. } => {
+                assert_eq!(detail.title, "Beta Note");
+                assert!(detail.content.contains("Target body"));
+                assert_eq!(detail.backlinks.len(), 1);
+                assert_eq!(detail.backlinks[0].source_rel_path, "Notes/alpha.md");
+                assert!(detail.backlinks[0].excerpt.contains("Links to [[beta]]."));
+            }
+            other => panic!("expected NoteLoaded, got {other:?}"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn warm_cache_reconciles_external_edit_create_delete_and_corrupt_recovery(
+    ) -> std::io::Result<()> {
+        let temp = TempDir::new("warm_reconcile")?;
+        fs::write(temp.root.join("keep.md"), "# Keep\nOriginal\n")?;
+        fs::write(temp.root.join("edit.md"), "# Edit\nBefore\n")?;
+        fs::write(temp.root.join("delete.md"), "# Delete\nBye\n")?;
+        fs::write(temp.root.join("touch.md"), "# Touch\nStable body\n")?;
+
+        // Build initial cache.
+        {
+            let (_cmd_tx, cmd_rx) = mpsc::channel();
+            let (evt_tx, evt_rx) = mpsc::channel();
+            let mut worker = VaultWorker::new(cmd_rx, evt_tx, None);
+            worker.open_vault(temp.root.clone());
+            let _ = evt_rx.recv_timeout(Duration::from_secs(2));
+        }
+
+        // Mutate files externally while closed (sleep briefly so mtime advances on coarse filesystems).
+        std::thread::sleep(Duration::from_millis(25));
+        fs::write(temp.root.join("edit.md"), "# Edited Title\nAfter change\n")?;
+        fs::write(
+            temp.root.join("created.md"),
+            "# Created\nNew external note\n",
+        )?;
+        fs::remove_file(temp.root.join("delete.md"))?;
+        // Timestamp-only touch without changing content.
+        fs::write(temp.root.join("touch.md"), "# Touch\nStable body\n")?;
+
+        let (_cmd_tx, cmd_rx) = mpsc::channel();
+        let (evt_tx, evt_rx) = mpsc::channel();
+        let mut worker = VaultWorker::new(cmd_rx, evt_tx, None);
+        worker.open_vault(temp.root.clone());
+
+        // First event is immediate warm-cache VaultLoaded (4 stale cached notes).
+        match evt_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(std::io::Error::other)?
+        {
+            WorkerEvent::VaultLoaded { snapshot, .. } => {
+                assert_eq!(snapshot.notes.len(), 4);
+            }
+            other => panic!("expected VaultLoaded, got {other:?}"),
+        }
+
+        // Second event is VaultUpdated after metadata reconciliation.
+        match evt_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(std::io::Error::other)?
+        {
+            WorkerEvent::VaultUpdated {
+                snapshot,
+                updated_details,
+            } => {
+                let paths: Vec<&str> = snapshot.notes.iter().map(|n| n.rel_path.as_str()).collect();
+                assert_eq!(paths, vec!["created.md", "edit.md", "keep.md", "touch.md"]);
+                assert!(!updated_details.iter().any(|d| d.rel_path == "touch.md"));
+                assert!(updated_details.iter().any(|d| d.rel_path == "edit.md"));
+                assert!(updated_details.iter().any(|d| d.rel_path == "created.md"));
+            }
+            other => panic!("expected VaultUpdated, got {other:?}"),
+        }
+
+        // Corrupt cache recovery falls back cleanly to cold scan and repairs .notef/index.bin.
+        fs::write(
+            notef_core::cache::cache_file_path(&temp.root),
+            b"CORRUPT_CACHE",
+        )?;
+        let (_cmd_tx2, cmd_rx2) = mpsc::channel();
+        let (evt_tx2, evt_rx2) = mpsc::channel();
+        let mut worker2 = VaultWorker::new(cmd_rx2, evt_tx2, None);
+        worker2.open_vault(temp.root.clone());
+        match evt_rx2
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(std::io::Error::other)?
+        {
+            WorkerEvent::VaultLoaded { snapshot, .. } => {
+                assert_eq!(snapshot.notes.len(), 4);
+            }
+            other => panic!("expected VaultLoaded after corrupt fallback, got {other:?}"),
+        }
+        assert!(load_vault_cache(&temp.root)
+            .map_err(std::io::Error::other)?
+            .is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn v1_cache_falls_back_cleanly_and_v2_warm_load_powers_prop_and_live_block_queries(
+    ) -> std::io::Result<()> {
+        let temp = TempDir::new("v2_query_warm")?;
+        fs::create_dir_all(temp.root.join("Projects"))?;
+        fs::write(
+            temp.root.join("README.md"),
+            "---\ntitle: Dashboard\n---\n# Dashboard\n\n```notef-query\nprop:status=active SORT path ASC VIEW table\n```\n\n```notef-query\ninvalid LIMIT 0\n```\n",
+        )?;
+        fs::write(
+            temp.root.join("Projects/alpha.md"),
+            "---\nstatus: active\ntags: [rust]\n---\n# Alpha Project\nLinks [[README]].\n",
+        )?;
+        fs::write(
+            temp.root.join("Projects/beta.md"),
+            "---\nstatus: archived\ntags: [rust]\n---\n# Beta Project\n",
+        )?;
+
+        // Write a stale v1 cache header to simulate upgrading from NoteF v1 cache.
+        let cache_dir = temp.root.join(notef_core::cache::CACHE_DIR_NAME);
+        fs::create_dir_all(&cache_dir)?;
+        let mut v1_bytes = Vec::new();
+        v1_bytes.extend_from_slice(&notef_core::cache::CACHE_MAGIC);
+        v1_bytes.extend_from_slice(&1u32.to_le_bytes());
+        v1_bytes.extend_from_slice(&0u64.to_le_bytes());
+        v1_bytes.extend_from_slice(&[0u8; 8]);
+        fs::write(notef_core::cache::cache_file_path(&temp.root), v1_bytes)?;
+
+        // Cold fallback succeeds and persists v2 cache.
+        {
+            let (_cmd_tx, cmd_rx) = mpsc::channel();
+            let (evt_tx, evt_rx) = mpsc::channel();
+            let mut worker = VaultWorker::new(cmd_rx, evt_tx, None);
+            worker.open_vault(temp.root.clone());
+            match evt_rx
+                .recv_timeout(Duration::from_secs(2))
+                .map_err(std::io::Error::other)?
+            {
+                WorkerEvent::VaultLoaded {
+                    snapshot,
+                    first_note,
+                    ..
+                } => {
+                    assert_eq!(snapshot.notes.len(), 3);
+                    let detail = first_note.expect("README preloaded");
+                    assert_eq!(detail.query_blocks.len(), 2);
+                    let res = detail.query_blocks[0]
+                        .result
+                        .as_ref()
+                        .expect("valid prop query");
+                    assert_eq!(res.rows.len(), 1);
+                    assert_eq!(res.rows[0].rel_path, "Projects/alpha.md");
+                    assert!(matches!(
+                        detail.query_blocks[1].result,
+                        Err(QueryError::InvalidLimit(_))
+                    ));
+                }
+                other => panic!("expected VaultLoaded, got {other:?}"),
+            }
+        }
+
+        // Warm reopen loads v2 cache in O(1) disk reads and supports prop: queries off-thread.
+        let handle = VaultWorkerHandle::spawn(None)?;
+        handle
+            .send(WorkerCommand::OpenVault(temp.root.clone()))
+            .map_err(std::io::Error::other)?;
+        let readme_id = match handle
+            .recv_timeout(Duration::from_secs(3))
+            .map_err(std::io::Error::other)?
+        {
+            WorkerEvent::VaultLoaded {
+                snapshot,
+                first_note,
+                ..
+            } => {
+                assert_eq!(snapshot.notes.len(), 3);
+                let detail = first_note.expect("first note");
+                assert_eq!(detail.query_blocks.len(), 2);
+                let ok_res = detail.query_blocks[0].result.as_ref().expect("warm prop");
+                assert_eq!(ok_res.rows.len(), 1);
+                assert_eq!(ok_res.rows[0].rel_path, "Projects/alpha.md");
+                detail.id
+            }
+            other => panic!("expected warm VaultLoaded, got {other:?}"),
+        };
+
+        // Live unsaved buffer evaluation via WorkerCommand::EvaluateQueryBlocks.
+        handle
+            .send(WorkerCommand::EvaluateQueryBlocks {
+                note_id: readme_id,
+                request_id: 77,
+                content: "```notef-query\nprop:status=archived VIEW list\n```\n".to_string(),
+            })
+            .map_err(std::io::Error::other)?;
+
+        let mut saw_evaluated = false;
+        for _ in 0..4 {
+            match handle
+                .recv_timeout(Duration::from_secs(3))
+                .map_err(std::io::Error::other)?
+            {
+                WorkerEvent::QueryBlocksEvaluated {
+                    note_id,
+                    request_id,
+                    blocks,
+                } => {
+                    assert_eq!(note_id, readme_id);
+                    assert_eq!(request_id, 77);
+                    assert_eq!(blocks.len(), 1);
+                    let res = blocks[0].result.as_ref().expect("archived query");
+                    assert_eq!(res.view, notef_core::QueryView::List);
+                    assert_eq!(res.rows.len(), 1);
+                    assert_eq!(res.rows[0].rel_path, "Projects/beta.md");
+                    saw_evaluated = true;
+                    break;
+                }
+                _ => continue,
+            }
+        }
+        assert!(saw_evaluated);
+        Ok(())
+    }
+
+    #[test]
+    fn worker_links_unlinked_mentions_and_rejects_stale_offsets() -> std::io::Result<()> {
+        let temp = TempDir::new("unlinked_mentions")?;
+        fs::write(
+            temp.root.join("target.md"),
+            "---\naliases: [Engine Alias]\n---\n# Rust Indexing Engine\nCore doc.\n",
+        )?;
+        fs::write(
+            temp.root.join("source.md"),
+            "# Source\nWe use Rust Indexing Engine and Engine Alias daily.\n",
+        )?;
+
+        let handle = VaultWorkerHandle::spawn(None)?;
+        handle
+            .send(WorkerCommand::OpenVault(temp.root.clone()))
+            .map_err(std::io::Error::other)?;
+        let snapshot = match handle
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(std::io::Error::other)?
+        {
+            WorkerEvent::VaultLoaded { snapshot, .. } => snapshot,
+            other => panic!("expected VaultLoaded, got {other:?}"),
+        };
+
+        let target = snapshot
+            .notes
+            .iter()
+            .find(|n| n.rel_path == "target.md")
+            .ok_or_else(|| std::io::Error::other("target missing"))?;
+        let source = snapshot
+            .notes
+            .iter()
+            .find(|n| n.rel_path == "source.md")
+            .ok_or_else(|| std::io::Error::other("source missing"))?;
+
+        handle
+            .send(WorkerCommand::LoadNote {
+                note_id: target.id,
+                open_in_new_tab: false,
+                open_in_split: true,
+            })
+            .map_err(std::io::Error::other)?;
+
+        let detail = match handle
+            .recv_timeout(Duration::from_secs(3))
+            .map_err(std::io::Error::other)?
+        {
+            WorkerEvent::NoteLoaded {
+                detail,
+                open_in_split,
+                ..
+            } => {
+                assert!(open_in_split);
+                detail
+            }
+            other => panic!("expected NoteLoaded, got {other:?}"),
+        };
+        assert_eq!(detail.unlinked_mentions.len(), 2);
+        let first_mention = detail.unlinked_mentions[0].clone();
+        assert_eq!(first_mention.matched_text, "Rust Indexing Engine");
+
+        // Convert the first unlinked mention into a [[wikilink]]
+        handle
+            .send(WorkerCommand::LinkUnlinkedMention {
+                source_note_id: source.id,
+                target_note_id: target.id,
+                byte_range: first_mention.byte_range.clone(),
+                matched_text: first_mention.matched_text.clone(),
+            })
+            .map_err(std::io::Error::other)?;
+
+        let mut saw_updated = false;
+        let mut saw_status = false;
+        for _ in 0..6 {
+            match handle
+                .recv_timeout(Duration::from_secs(3))
+                .map_err(std::io::Error::other)?
+            {
+                WorkerEvent::VaultUpdated {
+                    updated_details, ..
+                } => {
+                    let refreshed_target = updated_details
+                        .iter()
+                        .find(|d| d.rel_path == "target.md")
+                        .ok_or_else(|| std::io::Error::other("missing target detail"))?;
+                    assert_eq!(refreshed_target.backlinks.len(), 1);
+                    assert_eq!(refreshed_target.unlinked_mentions.len(), 1);
+                    assert_eq!(
+                        refreshed_target.unlinked_mentions[0].matched_text,
+                        "Engine Alias"
+                    );
+                    assert!(updated_details.iter().any(|d| d.rel_path == "source.md"));
+                    saw_updated = true;
+                }
+                WorkerEvent::StatusInfo(msg) => {
+                    assert!(msg.contains("Linked"));
+                    saw_status = true;
+                }
+                _ => {}
+            }
+            if saw_updated && saw_status {
+                break;
+            }
+        }
+        assert!(saw_updated && saw_status);
+        let disk = fs::read_to_string(temp.root.join("source.md"))?;
+        assert!(disk.contains("[[target|Rust Indexing Engine]]"));
+
+        // Re-sending stale byte_range triggers Error + NoteDetailRefreshed
+        handle
+            .send(WorkerCommand::LinkUnlinkedMention {
+                source_note_id: source.id,
+                target_note_id: target.id,
+                byte_range: first_mention.byte_range,
+                matched_text: first_mention.matched_text,
+            })
+            .map_err(std::io::Error::other)?;
+
+        let mut saw_error = false;
+        let mut saw_refreshed = false;
+        for _ in 0..6 {
+            match handle
+                .recv_timeout(Duration::from_secs(3))
+                .map_err(std::io::Error::other)?
+            {
+                WorkerEvent::Error(_) => saw_error = true,
+                WorkerEvent::NoteDetailRefreshed(d) => {
+                    assert_eq!(d.rel_path, "target.md");
+                    assert_eq!(d.unlinked_mentions.len(), 1);
+                    saw_refreshed = true;
+                }
+                _ => {}
+            }
+            if saw_error && saw_refreshed {
+                break;
+            }
+        }
+        assert!(saw_error && saw_refreshed);
+        Ok(())
+    }
+
+    #[test]
+    fn lazy_mention_hydration_respects_read_budget_on_warm_vault() -> std::io::Result<()> {
+        let temp = TempDir::new("lazy_mention_cap")?;
+        fs::write(temp.root.join("README.md"), "# Home\nIndex.\n")?;
+        fs::write(temp.root.join("target.md"), "# TargetTopic\n")?;
+        for i in 0..80 {
+            fs::write(
+                temp.root.join(format!("note_{i:03}.md")),
+                format!("# Note {i}\nMentions TargetTopic here.\n"),
+            )?;
+        }
+
+        // Build warm cache first.
+        {
+            let (_cmd_tx, cmd_rx) = mpsc::channel();
+            let (evt_tx, evt_rx) = mpsc::channel();
+            let mut worker = VaultWorker::new(cmd_rx, evt_tx, None);
+            worker.open_vault(temp.root.clone());
+            let _ = evt_rx.recv_timeout(Duration::from_secs(3));
+        }
+
+        let (_cmd_tx, cmd_rx) = mpsc::channel();
+        let (evt_tx, evt_rx) = mpsc::channel();
+        let mut worker = VaultWorker::new(cmd_rx, evt_tx, None);
+        worker.open_vault(temp.root.clone());
+        let snap = match evt_rx
+            .recv_timeout(Duration::from_secs(3))
+            .map_err(std::io::Error::other)?
+        {
+            WorkerEvent::VaultLoaded { snapshot, .. } => snapshot,
+            other => panic!("expected VaultLoaded, got {other:?}"),
+        };
+        let target_id = snap
+            .notes
+            .iter()
+            .find(|n| n.rel_path == "target.md")
+            .map(|n| n.id)
+            .ok_or_else(|| std::io::Error::other("target missing"))?;
+
+        worker.load_note(target_id, false, false);
+        match evt_rx
+            .recv_timeout(Duration::from_secs(3))
+            .map_err(std::io::Error::other)?
+        {
+            WorkerEvent::NoteLoaded { detail, .. } => {
+                assert_eq!(detail.unlinked_mentions.len(), MAX_LAZY_MENTION_READS);
+                assert_eq!(worker.contents.len(), MAX_LAZY_MENTION_READS + 2);
+            }
+            other => panic!("expected NoteLoaded, got {other:?}"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rescan_in_place_emits_snapshot_without_rebuilding_all_note_details() -> std::io::Result<()> {
+        let temp = TempDir::new("rescan_no_n2")?;
+        fs::write(temp.root.join("a.md"), "# Alpha\nMentions Beta.\n")?;
+        fs::write(temp.root.join("b.md"), "# Beta\nBody.\n")?;
+
+        let (_cmd_tx, cmd_rx) = mpsc::channel();
+        let (evt_tx, evt_rx) = mpsc::channel();
+        let mut worker = VaultWorker::new(cmd_rx, evt_tx, None);
+        worker.open_vault(temp.root.clone());
+        let _ = evt_rx.recv_timeout(Duration::from_secs(2));
+
+        worker.rescan_in_place(&temp.root);
+        match evt_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(std::io::Error::other)?
+        {
+            WorkerEvent::VaultUpdated {
+                snapshot,
+                updated_details,
+            } => {
+                assert_eq!(snapshot.notes.len(), 2);
+                assert!(updated_details.is_empty());
             }
             other => panic!("expected VaultUpdated, got {other:?}"),
         }

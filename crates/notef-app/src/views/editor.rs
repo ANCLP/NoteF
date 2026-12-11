@@ -4,20 +4,20 @@ use std::ops::Range;
 
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
-    Align, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Layout, Margin, RichText,
-    ScrollArea, Stroke, TextEdit, Ui,
+    Align, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Grid, Layout, Margin,
+    RichText, ScrollArea, Stroke, TextEdit, Ui,
 };
 use notef_core::index::fnv1a_64;
-use notef_core::parse_markdown;
+use notef_core::{extract_notef_query_blocks, parse_markdown, QueryView};
 
 use crate::theme::{
-    ACCENT_LINK, ACCENT_PRIMARY, ACCENT_TAG, ACCENT_WARN, BG_CANVAS, BG_ELEVATED, BG_HOVER,
-    BG_PANEL, BORDER_FOCUS, BORDER_HAIRLINE, FONT_BODY_SIZE, FONT_H1_SIZE, FONT_H2_SIZE,
-    FONT_MONO_SIZE, RADIUS_FOUR, RADIUS_PILL, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS,
-    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    ACCENT_ERROR, ACCENT_LINK, ACCENT_PRIMARY, ACCENT_TAG, ACCENT_WARN, BG_CANVAS, BG_ELEVATED,
+    BG_HOVER, BG_PANEL, BORDER_FOCUS, BORDER_HAIRLINE, FONT_BODY_SIZE, FONT_CHROME_SIZE,
+    FONT_H1_SIZE, FONT_H2_SIZE, FONT_MONO_SIZE, RADIUS_EIGHT, RADIUS_FOUR, RADIUS_PILL, SPACE_LG,
+    SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
-use crate::views::{EditorLayoutCache, OpenTab, UiAction};
-use crate::worker::VaultSnapshot;
+use crate::views::{CenterMode, EditorLayoutCache, OpenTab, UiAction};
+use crate::worker::{EvaluatedQueryBlock, VaultSnapshot};
 
 const MAX_READABLE_WIDTH: f32 = 760.0;
 
@@ -64,6 +64,7 @@ pub fn render_editor_pane(
                     Layout::top_down(Align::Min),
                     |ui| {
                         render_frontmatter_strip(ui, tab);
+                        render_editor_mode_toolbar(ui, tab, actions);
                         ui.add_space(SPACE_MD);
 
                         if tab.reading_mode {
@@ -273,6 +274,7 @@ fn render_live_editor(
                         actions.push(UiAction::OpenOrCreateTarget {
                             raw_target: target,
                             new_tab: ui.input(|i| i.modifiers.shift),
+                            open_in_split: false,
                         });
                     }
                 }
@@ -316,11 +318,57 @@ fn render_live_editor(
                     actions.push(UiAction::OpenOrCreateTarget {
                         raw_target: wl.target.to_string(),
                         new_tab: ui.input(|i| i.modifiers.command),
+                        open_in_split: false,
                     });
                 }
             }
         });
     }
+}
+
+fn render_editor_mode_toolbar(ui: &mut Ui, tab: &OpenTab, actions: &mut Vec<UiAction>) {
+    let has_query_blocks =
+        tab.buffer.contains("notef-query") && !extract_notef_query_blocks(&tab.buffer).is_empty();
+    if !tab.reading_mode && !has_query_blocks {
+        return;
+    }
+
+    ui.add_space(SPACE_XS);
+    ui.horizontal(|ui| {
+        let label = if tab.reading_mode {
+            "Switch to Edit (Ctrl+Shift+R)"
+        } else {
+            "Read (Ctrl+Shift+R)"
+        };
+        let btn = ui.add(
+            egui::Button::new(
+                RichText::new(label)
+                    .font(FontId::new(FONT_MONO_SIZE, FontFamily::Monospace))
+                    .color(if tab.reading_mode {
+                        ACCENT_LINK
+                    } else {
+                        TEXT_PRIMARY
+                    }),
+            )
+            .fill(BG_ELEVATED)
+            .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
+            .corner_radius(RADIUS_FOUR),
+        );
+        if btn.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if btn.clicked() {
+            actions.push(UiAction::ToggleReadingMode);
+        }
+
+        if !tab.reading_mode && has_query_blocks {
+            ui.label(
+                RichText::new("Switch to Read (Ctrl+Shift+R) to preview live notef-query blocks")
+                    .font(FontId::new(FONT_MONO_SIZE, FontFamily::Monospace))
+                    .color(TEXT_MUTED),
+            );
+        }
+    });
 }
 
 fn render_reading_view(
@@ -334,23 +382,32 @@ fn render_reading_view(
     let body_start = parsed.frontmatter.as_ref().map_or(0, |fm| fm.span.end);
     let body = text.get(body_start..).unwrap_or(text);
 
-    let mut in_code_block = false;
-    let mut code_lang = String::new();
+    let mut active_fence: Option<(u8, usize, String)> = None;
     let mut code_buf = String::new();
+    let mut query_block_idx = 0usize;
 
     for line in body.lines() {
-        let trimmed = line.trim_start();
-        if !in_code_block && (trimmed.starts_with("```") || trimmed.starts_with("~~~")) {
-            in_code_block = true;
-            code_lang = trimmed.trim_start_matches(['`', '~']).trim().to_string();
-            code_buf.clear();
-            continue;
-        }
-        if in_code_block {
-            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-                render_code_card(ui, &code_lang, &code_buf);
+        let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+        let trimmed = if leading_spaces <= 3 {
+            &line[leading_spaces..]
+        } else {
+            line.trim_start()
+        };
+
+        if let Some((fc, flen, ref code_lang)) = active_fence {
+            if leading_spaces <= 3 && is_closing_fence_line(trimmed, fc, flen) {
+                if code_lang == "notef-query" {
+                    if let Some(block) = tab.query_blocks.get(query_block_idx) {
+                        render_query_card(ui, block, actions);
+                    } else {
+                        render_pending_query_card(ui, code_buf.trim());
+                    }
+                    query_block_idx += 1;
+                } else {
+                    render_code_card(ui, code_lang, &code_buf);
+                }
                 ui.add_space(SPACE_SM);
-                in_code_block = false;
+                active_fence = None;
                 code_buf.clear();
             } else {
                 if !code_buf.is_empty() {
@@ -359,6 +416,14 @@ fn render_reading_view(
                 code_buf.push_str(line);
             }
             continue;
+        }
+
+        if leading_spaces <= 3 {
+            if let Some((fc, flen, info)) = parse_fence_open_line(trimmed) {
+                active_fence = Some((fc, flen, info.to_string()));
+                code_buf.clear();
+                continue;
+            }
         }
 
         if let Some((level, heading_text)) = parse_heading_line(trimmed) {
@@ -390,8 +455,367 @@ fn render_reading_view(
         render_rich_prose_line(ui, line, vault, actions);
     }
 
-    if in_code_block && !code_buf.is_empty() {
-        render_code_card(ui, &code_lang, &code_buf);
+    if let Some((_, _, code_lang)) = active_fence {
+        if !code_buf.is_empty() {
+            render_code_card(ui, &code_lang, &code_buf);
+        }
+    }
+}
+
+fn parse_fence_open_line(trimmed: &str) -> Option<(u8, usize, &str)> {
+    let ch = *trimmed.as_bytes().first()?;
+    if ch != b'`' && ch != b'~' {
+        return None;
+    }
+    let len = trimmed.bytes().take_while(|&b| b == ch).count();
+    if len < 3 {
+        return None;
+    }
+    let info = trimmed[len..].trim();
+    if ch == b'`' && info.contains('`') {
+        return None;
+    }
+    Some((ch, len, info))
+}
+
+fn is_closing_fence_line(trimmed: &str, ch: u8, min_len: usize) -> bool {
+    let count = trimmed.bytes().take_while(|&b| b == ch).count();
+    count >= min_len && trimmed[count..].trim().is_empty()
+}
+
+fn render_pending_query_card(ui: &mut Ui, query_text: &str) {
+    Frame::new()
+        .fill(BG_PANEL)
+        .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
+        .corner_radius(RADIUS_EIGHT)
+        .show(ui, |ui| {
+            Frame::new()
+                .fill(BG_ELEVATED)
+                .inner_margin(Margin::symmetric(SPACE_MD as i8, 6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("notef-query")
+                                .font(FontId::new(FONT_MONO_SIZE, FontFamily::Monospace))
+                                .strong()
+                                .color(ACCENT_PRIMARY),
+                        );
+                        ui.label(
+                            RichText::new(query_text)
+                                .font(FontId::new(FONT_MONO_SIZE, FontFamily::Monospace))
+                                .color(TEXT_MUTED),
+                        );
+                    });
+                });
+            Frame::new()
+                .inner_margin(Margin::same(SPACE_MD as i8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("Evaluating query...")
+                            .font(FontId::new(FONT_MONO_SIZE, FontFamily::Monospace))
+                            .color(TEXT_MUTED),
+                    );
+                });
+        });
+}
+
+fn render_query_card(ui: &mut Ui, block: &EvaluatedQueryBlock, actions: &mut Vec<UiAction>) {
+    Frame::new()
+        .fill(BG_PANEL)
+        .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
+        .corner_radius(RADIUS_EIGHT)
+        .show(ui, |ui| {
+            // Card header
+            Frame::new()
+                .fill(BG_ELEVATED)
+                .inner_margin(Margin::symmetric(SPACE_MD as i8, 6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("notef-query")
+                                .font(FontId::new(FONT_MONO_SIZE, FontFamily::Monospace))
+                                .strong()
+                                .color(ACCENT_PRIMARY),
+                        );
+                        let summary = truncate_query_summary(&block.query_text, 56);
+                        ui.label(
+                            RichText::new(summary)
+                                .font(FontId::new(FONT_MONO_SIZE, FontFamily::Monospace))
+                                .color(TEXT_SECONDARY),
+                        )
+                        .on_hover_text(&block.query_text);
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            match &block.result {
+                                Ok(res) => {
+                                    let ms = (res.elapsed_us as f64) / 1000.0;
+                                    let count_text = if res.rows.len() < res.total_matched {
+                                        format!("{}/{} notes", res.rows.len(), res.total_matched)
+                                    } else {
+                                        format!("{} notes", res.total_matched)
+                                    };
+                                    let badge = format!("{ms:.2}ms · {count_text}");
+                                    Frame::new()
+                                        .fill(Color32::from_rgba_unmultiplied(0x34, 0xD3, 0x99, 20))
+                                        .stroke(Stroke::new(
+                                            1.0,
+                                            Color32::from_rgba_unmultiplied(0x34, 0xD3, 0x99, 70),
+                                        ))
+                                        .corner_radius(RADIUS_PILL)
+                                        .inner_margin(Margin::symmetric(8, 2))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(badge)
+                                                    .font(FontId::new(
+                                                        FONT_MONO_SIZE,
+                                                        FontFamily::Monospace,
+                                                    ))
+                                                    .color(ACCENT_TAG),
+                                            );
+                                        });
+                                }
+                                Err(_) => {
+                                    Frame::new()
+                                        .fill(Color32::from_rgba_unmultiplied(0xF8, 0x71, 0x71, 20))
+                                        .stroke(Stroke::new(
+                                            1.0,
+                                            Color32::from_rgba_unmultiplied(0xF8, 0x71, 0x71, 70),
+                                        ))
+                                        .corner_radius(RADIUS_PILL)
+                                        .inner_margin(Margin::symmetric(8, 2))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new("syntax error")
+                                                    .font(FontId::new(
+                                                        FONT_MONO_SIZE,
+                                                        FontFamily::Monospace,
+                                                    ))
+                                                    .color(ACCENT_ERROR),
+                                            );
+                                        });
+                                }
+                            }
+                        });
+                    });
+                });
+
+            // Card body
+            Frame::new()
+                .inner_margin(Margin::same(SPACE_MD as i8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    match &block.result {
+                        Err(err) => {
+                            Frame::new()
+                                .fill(Color32::from_rgba_unmultiplied(0xF8, 0x71, 0x71, 20))
+                                .stroke(Stroke::new(1.0, ACCENT_ERROR))
+                                .corner_radius(RADIUS_FOUR)
+                                .inner_margin(Margin::same(SPACE_SM as i8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(
+                                        RichText::new(format!("Query error: {err}"))
+                                            .font(FontId::new(
+                                                FONT_MONO_SIZE,
+                                                FontFamily::Monospace,
+                                            ))
+                                            .color(ACCENT_ERROR),
+                                    );
+                                });
+                        }
+                        Ok(res) if res.rows.is_empty() => {
+                            ui.label(
+                                RichText::new("No notes matched this query.")
+                                    .font(FontId::new(FONT_CHROME_SIZE, FontFamily::Proportional))
+                                    .color(TEXT_MUTED),
+                            );
+                        }
+                        Ok(res) => match res.view {
+                            QueryView::Table => {
+                                Grid::new(("notef_query_grid", block.block_index))
+                                    .num_columns(4)
+                                    .striped(true)
+                                    .spacing([SPACE_MD, 6.0])
+                                    .show(ui, |ui| {
+                                        for col in ["Note", "Folder", "Tags", "Backlinks"] {
+                                            ui.label(
+                                                RichText::new(col)
+                                                    .font(FontId::new(
+                                                        FONT_MONO_SIZE,
+                                                        FontFamily::Monospace,
+                                                    ))
+                                                    .color(TEXT_MUTED),
+                                            );
+                                        }
+                                        ui.end_row();
+
+                                        for row in &res.rows {
+                                            render_query_title_link(
+                                                ui,
+                                                row.note_id,
+                                                &row.title,
+                                                &row.rel_path,
+                                                actions,
+                                            );
+                                            let folder_label = if row.folder.is_empty() {
+                                                "/"
+                                            } else {
+                                                row.folder.as_str()
+                                            };
+                                            ui.label(
+                                                RichText::new(folder_label)
+                                                    .font(FontId::new(
+                                                        FONT_MONO_SIZE,
+                                                        FontFamily::Monospace,
+                                                    ))
+                                                    .color(TEXT_SECONDARY),
+                                            );
+                                            render_query_tag_pills(ui, &row.tags);
+                                            ui.label(
+                                                RichText::new(format!("{}", row.backlink_count))
+                                                    .font(FontId::new(
+                                                        FONT_MONO_SIZE,
+                                                        FontFamily::Monospace,
+                                                    ))
+                                                    .color(TEXT_MUTED),
+                                            );
+                                            ui.end_row();
+                                        }
+                                    });
+                            }
+                            QueryView::List => {
+                                for row in &res.rows {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new("•")
+                                                .font(FontId::new(
+                                                    FONT_BODY_SIZE,
+                                                    FontFamily::Monospace,
+                                                ))
+                                                .color(TEXT_MUTED),
+                                        );
+                                        render_query_title_link(
+                                            ui,
+                                            row.note_id,
+                                            &row.title,
+                                            &row.rel_path,
+                                            actions,
+                                        );
+                                        if !row.folder.is_empty() {
+                                            ui.label(
+                                                RichText::new(&row.folder)
+                                                    .font(FontId::new(
+                                                        FONT_MONO_SIZE,
+                                                        FontFamily::Monospace,
+                                                    ))
+                                                    .color(TEXT_SECONDARY),
+                                            );
+                                        }
+                                        render_query_tag_pills(ui, &row.tags);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} backlinks",
+                                                row.backlink_count
+                                            ))
+                                            .font(FontId::new(
+                                                FONT_MONO_SIZE,
+                                                FontFamily::Monospace,
+                                            ))
+                                            .color(TEXT_MUTED),
+                                        );
+                                    });
+                                }
+                            }
+                        },
+                    }
+                });
+        });
+}
+
+fn render_query_title_link(
+    ui: &mut Ui,
+    note_id: notef_core::NoteId,
+    title: &str,
+    rel_path: &str,
+    actions: &mut Vec<UiAction>,
+) {
+    let resp = ui
+        .add(
+            egui::Button::new(
+                RichText::new(title)
+                    .font(FontId::new(FONT_CHROME_SIZE, FontFamily::Proportional))
+                    .color(ACCENT_LINK)
+                    .underline(),
+            )
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::NONE)
+            .frame(false),
+        )
+        .on_hover_text(rel_path);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if resp.clicked() {
+        actions.push(UiAction::OpenNote {
+            note_id,
+            new_tab: ui.input(|i| i.modifiers.command),
+            open_in_split: false,
+            line: None,
+        });
+        actions.push(UiAction::SetCenterMode(CenterMode::Editor));
+    }
+}
+
+fn render_query_tag_pills(ui: &mut Ui, tags: &[String]) {
+    if tags.is_empty() {
+        ui.label(
+            RichText::new("—")
+                .font(FontId::new(FONT_MONO_SIZE, FontFamily::Monospace))
+                .color(TEXT_MUTED),
+        );
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        for tag in tags.iter().take(4) {
+            Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(0x34, 0xD3, 0x99, 24))
+                .stroke(Stroke::new(
+                    1.0,
+                    Color32::from_rgba_unmultiplied(0x34, 0xD3, 0x99, 70),
+                ))
+                .corner_radius(RADIUS_PILL)
+                .inner_margin(Margin::symmetric(6, 1))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!("#{tag}"))
+                            .font(FontId::new(FONT_MONO_SIZE, FontFamily::Monospace))
+                            .color(ACCENT_TAG),
+                    );
+                });
+        }
+        if tags.len() > 4 {
+            ui.label(
+                RichText::new(format!("+{}", tags.len() - 4))
+                    .font(FontId::new(FONT_MONO_SIZE, FontFamily::Monospace))
+                    .color(TEXT_MUTED),
+            );
+        }
+    });
+}
+
+fn truncate_query_summary(query: &str, max_chars: usize) -> String {
+    let single_line = query.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single_line.chars().count() <= max_chars {
+        single_line
+    } else {
+        let clipped: String = single_line
+            .chars()
+            .take(max_chars.saturating_sub(3))
+            .collect();
+        format!("{clipped}...")
     }
 }
 
@@ -494,6 +918,7 @@ fn render_rich_prose_line(
                         actions.push(UiAction::OpenOrCreateTarget {
                             raw_target: payload,
                             new_tab: ui.input(|i| i.modifiers.command),
+                            open_in_split: false,
                         });
                     }
                 } else {

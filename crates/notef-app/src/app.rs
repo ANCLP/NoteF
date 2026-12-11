@@ -4,14 +4,20 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use egui::{CentralPanel, Context, Frame, Key, Margin, Modifiers, Panel, Stroke, Ui};
+use egui::{
+    CentralPanel, Context, CursorIcon, FontFamily, FontId, Frame, Id, Key, Margin, Modifiers,
+    Panel, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, Vec2,
+};
+use notef_core::extract_notef_query_blocks;
 use notef_core::index::fnv1a_64;
 use notef_core::NoteId;
 
 use crate::graph_sim::{GraphConfig, GraphSimulation};
 use crate::theme::{
-    self, BG_CANVAS, BG_PANEL, BORDER_HAIRLINE, FONT_CHROME_SIZE, FONT_MONO_SIZE, ICON_RAIL_WIDTH,
-    INSPECTOR_WIDTH, SIDEBAR_WIDTH, STATUS_BAR_HEIGHT, TAB_BAR_HEIGHT, TEXT_MUTED, TEXT_PRIMARY,
+    self, ACCENT_LINK, ACCENT_WARN, BG_CANVAS, BG_ELEVATED, BG_PANEL, BORDER_FOCUS,
+    BORDER_HAIRLINE, FONT_CHROME_SIZE, FONT_MONO_SIZE, ICON_RAIL_WIDTH, INSPECTOR_WIDTH,
+    RADIUS_FOUR, SIDEBAR_WIDTH, SPACE_SM, STATUS_BAR_HEIGHT, TAB_BAR_HEIGHT, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::views::editor::render_editor_pane;
 use crate::views::graph::render_graph_view;
@@ -22,13 +28,15 @@ use crate::views::workspace::{
     render_tab_strip, render_vault_explorer, render_welcome_view, ExplorerState,
 };
 use crate::views::{
-    CenterMode, DeletePromptState, DeleteTarget, ExportModalState, InlineRenameState,
-    NewFolderPromptState, NewNotePromptState, OpenTab, QuickSwitcherState, RenameTarget, UiAction,
+    CenterMode, DeletePromptState, DeleteTarget, ExportModalState, FocusedPane, InlineRenameState,
+    NewFolderPromptState, NewNotePromptState, OpenTab, QuickSwitcherState, RenameTarget,
+    SplitContent, UiAction,
 };
 use crate::worker::{NoteDetail, VaultSnapshot, VaultWorkerHandle, WorkerCommand, WorkerEvent};
 
 const MAX_EVENTS_PER_FRAME: usize = 64;
 const SAVE_COALESCE_WINDOW: Duration = Duration::from_millis(120);
+const SPLIT_HEADER_HEIGHT: f32 = 28.0;
 
 /// Main NoteF desktop application state implementing [`eframe::App`].
 pub struct NoteFApp {
@@ -37,8 +45,12 @@ pub struct NoteFApp {
     tabs: Vec<OpenTab>,
     active_tab: usize,
     center_mode: CenterMode,
+    split_content: SplitContent,
+    focused_pane: FocusedPane,
+    split_ratio: f32,
     sidebar_open: bool,
     inspector_open: bool,
+    unlinked_mentions_expanded: bool,
     explorer: ExplorerState,
     quick_switcher: QuickSwitcherState,
     new_note_prompt: NewNotePromptState,
@@ -50,6 +62,7 @@ pub struct NoteFApp {
     banner: Option<(bool, String)>,
     last_save_dispatch: Option<(NoteId, u64, Instant)>,
     pending_scroll_line: Option<(NoteId, u32)>,
+    query_request_id: u64,
 }
 
 impl NoteFApp {
@@ -72,8 +85,12 @@ impl NoteFApp {
             tabs: Vec::new(),
             active_tab: 0,
             center_mode: CenterMode::Editor,
+            split_content: SplitContent::None,
+            focused_pane: FocusedPane::Primary,
+            split_ratio: 0.5,
             sidebar_open: true,
             inspector_open: true,
+            unlinked_mentions_expanded: true,
             explorer: ExplorerState::default(),
             quick_switcher: QuickSwitcherState::default(),
             new_note_prompt: NewNotePromptState::default(),
@@ -85,6 +102,7 @@ impl NoteFApp {
             banner: None,
             last_save_dispatch: None,
             pending_scroll_line: None,
+            query_request_id: 0,
         })
     }
 
@@ -108,9 +126,11 @@ impl NoteFApp {
                 self.tabs.clear();
                 self.active_tab = 0;
                 self.center_mode = CenterMode::Editor;
+                self.split_content = SplitContent::None;
+                self.focused_pane = FocusedPane::Primary;
                 self.graph_sim = GraphSimulation::default();
                 if let Some(detail) = first_note {
-                    self.open_detail_in_tab(detail, true, None);
+                    self.open_detail_in_tab(*detail, true, false, None);
                 }
                 if !warnings.is_empty() {
                     self.banner = Some((
@@ -152,16 +172,41 @@ impl NoteFApp {
                     }
                 }
                 self.vault = Some(snapshot);
+                let mut refreshed_ids = Vec::with_capacity(updated_details.len());
                 for detail in updated_details {
+                    refreshed_ids.push(detail.id);
                     self.refresh_tab_from_detail(detail);
                 }
-                if self.center_mode == CenterMode::Graph {
+                let other_ids: Vec<NoteId> = self
+                    .tabs
+                    .iter()
+                    .filter(|t| !refreshed_ids.contains(&t.note_id))
+                    .map(|t| t.note_id)
+                    .collect();
+                for id in other_ids {
+                    let _ = self
+                        .worker
+                        .send(WorkerCommand::RefreshNoteDetail { note_id: id });
+                }
+                let tabs_to_eval: Vec<(NoteId, String)> = self
+                    .tabs
+                    .iter()
+                    .filter(|t| tab_has_query_blocks(t))
+                    .map(|t| (t.note_id, t.buffer.clone()))
+                    .collect();
+                for (note_id, content) in tabs_to_eval {
+                    self.dispatch_evaluate_query_blocks(note_id, content);
+                }
+                if self.center_mode == CenterMode::Graph
+                    || self.split_content == SplitContent::Graph
+                {
                     self.dispatch_build_graph();
                 }
             }
             WorkerEvent::NoteLoaded {
                 detail,
                 open_in_new_tab,
+                open_in_split,
             } => {
                 let scroll_line = self.pending_scroll_line.take().and_then(|(id, line)| {
                     if id == detail.id {
@@ -170,7 +215,10 @@ impl NoteFApp {
                         None
                     }
                 });
-                self.open_detail_in_tab(detail, open_in_new_tab, scroll_line);
+                self.open_detail_in_tab(detail, open_in_new_tab, open_in_split, scroll_line);
+            }
+            WorkerEvent::NoteDetailRefreshed(detail) => {
+                self.refresh_tab_from_detail(detail);
             }
             WorkerEvent::NoteSaved { detail, .. } => {
                 for tab in &mut self.tabs {
@@ -181,8 +229,21 @@ impl NoteFApp {
                         tab.tags = detail.tags.clone();
                         tab.frontmatter_entries = detail.frontmatter_entries.clone();
                         tab.backlinks = detail.backlinks.clone();
+                        tab.unlinked_mentions = detail.unlinked_mentions.clone();
+                        tab.query_blocks = detail.query_blocks.clone();
                         tab.title = detail.title.clone();
                     }
+                }
+                let other_ids: Vec<NoteId> = self
+                    .tabs
+                    .iter()
+                    .filter(|t| t.note_id != detail.id)
+                    .map(|t| t.note_id)
+                    .collect();
+                for id in other_ids {
+                    let _ = self
+                        .worker
+                        .send(WorkerCommand::RefreshNoteDetail { note_id: id });
                 }
             }
             WorkerEvent::SearchResults {
@@ -263,6 +324,17 @@ impl NoteFApp {
                     .collapsed_folders
                     .retain(|f| f != &rel_path && !f.starts_with(&prefix));
             }
+            WorkerEvent::QueryBlocksEvaluated {
+                note_id,
+                request_id,
+                blocks,
+            } => {
+                for tab in &mut self.tabs {
+                    if tab.note_id == note_id && tab.query_request_id == request_id {
+                        tab.query_blocks = blocks.clone();
+                    }
+                }
+            }
             WorkerEvent::StatusInfo(msg) => {
                 self.banner = Some((false, msg));
             }
@@ -272,14 +344,46 @@ impl NoteFApp {
         }
     }
 
+    fn focused_tab_index(&self) -> usize {
+        match (self.focused_pane, self.split_content) {
+            (FocusedPane::Secondary, SplitContent::Note(split_idx))
+                if split_idx < self.tabs.len() =>
+            {
+                split_idx
+            }
+            _ => self.active_tab,
+        }
+    }
+
     fn open_detail_in_tab(
         &mut self,
         detail: NoteDetail,
         open_in_new_tab: bool,
+        open_in_split: bool,
         scroll_line: Option<u32>,
     ) {
         if let Some(existing_idx) = self.tabs.iter().position(|t| t.note_id == detail.id) {
-            self.active_tab = existing_idx;
+            if open_in_split {
+                if existing_idx != self.active_tab {
+                    self.split_content = SplitContent::Note(existing_idx);
+                    self.focused_pane = FocusedPane::Secondary;
+                    self.center_mode = CenterMode::Editor;
+                } else if self.tabs.len() > 1 {
+                    let other = if existing_idx == 0 { 1 } else { 0 };
+                    self.active_tab = other;
+                    self.split_content = SplitContent::Note(existing_idx);
+                    self.focused_pane = FocusedPane::Secondary;
+                    self.center_mode = CenterMode::Editor;
+                } else {
+                    self.focused_pane = FocusedPane::Primary;
+                    self.center_mode = CenterMode::Editor;
+                }
+            } else if self.split_content == SplitContent::Note(existing_idx) {
+                self.focused_pane = FocusedPane::Secondary;
+            } else {
+                self.active_tab = existing_idx;
+                self.focused_pane = FocusedPane::Primary;
+            }
             if let Some(line) = scroll_line {
                 self.tabs[existing_idx].scroll_to_line = Some(line);
             }
@@ -299,13 +403,32 @@ impl NoteFApp {
             tags: detail.tags,
             frontmatter_entries: detail.frontmatter_entries,
             backlinks: detail.backlinks,
+            unlinked_mentions: detail.unlinked_mentions,
+            query_blocks: detail.query_blocks,
+            query_request_id: 0,
             scroll_to_line: scroll_line,
             layout_cache: None,
         };
 
+        if open_in_split {
+            self.tabs.push(new_tab);
+            let new_idx = self.tabs.len() - 1;
+            self.center_mode = CenterMode::Editor;
+            if self.tabs.len() == 1 {
+                self.active_tab = 0;
+                self.split_content = SplitContent::None;
+                self.focused_pane = FocusedPane::Primary;
+            } else {
+                self.split_content = SplitContent::Note(new_idx);
+                self.focused_pane = FocusedPane::Secondary;
+            }
+            return;
+        }
+
         if open_in_new_tab || self.tabs.is_empty() {
             self.tabs.push(new_tab);
             self.active_tab = self.tabs.len() - 1;
+            self.focused_pane = FocusedPane::Primary;
         } else if let Some(slot) = self.tabs.get_mut(self.active_tab) {
             if !slot.dirty {
                 *slot = new_tab;
@@ -313,6 +436,7 @@ impl NoteFApp {
                 self.tabs.push(new_tab);
                 self.active_tab = self.tabs.len() - 1;
             }
+            self.focused_pane = FocusedPane::Primary;
         }
     }
 
@@ -326,6 +450,10 @@ impl NoteFApp {
             tab.tags = detail.tags.clone();
             tab.frontmatter_entries = detail.frontmatter_entries.clone();
             tab.backlinks = detail.backlinks.clone();
+            tab.unlinked_mentions = detail.unlinked_mentions.clone();
+            if !tab.dirty {
+                tab.query_blocks = detail.query_blocks.clone();
+            }
             if !tab.dirty && tab.saved_hash != detail.content_hash {
                 tab.buffer = detail.content.clone();
                 tab.saved_hash = detail.content_hash;
@@ -345,9 +473,16 @@ impl NoteFApp {
             return;
         }
 
+        let focused_idx = self.focused_tab_index();
         ctx.input_mut(|i| {
             if i.consume_key(Modifiers::COMMAND, Key::K) {
                 actions.push(UiAction::OpenQuickSwitcher);
+            }
+            // Check Ctrl+Shift+S / Ctrl+Shift+\ BEFORE Ctrl+S / Ctrl+\ so neither collides.
+            if i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::S)
+                || i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Backslash)
+            {
+                actions.push(UiAction::ToggleSplitPane);
             }
             if i.consume_key(Modifiers::COMMAND, Key::S) {
                 actions.push(UiAction::SaveActiveNote);
@@ -356,7 +491,7 @@ impl NoteFApp {
                 actions.push(UiAction::OpenNewNotePrompt);
             }
             if i.consume_key(Modifiers::COMMAND, Key::E) {
-                if let Some(tab) = self.tabs.get(self.active_tab) {
+                if let Some(tab) = self.tabs.get(focused_idx) {
                     actions.push(UiAction::OpenExportModal {
                         note_id: tab.note_id,
                     });
@@ -379,8 +514,12 @@ impl NoteFApp {
             if i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::I) {
                 actions.push(UiAction::ToggleInspector);
             }
+            if i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::R) && !self.tabs.is_empty()
+            {
+                actions.push(UiAction::ToggleReadingMode);
+            }
             if i.consume_key(Modifiers::COMMAND, Key::W) && !self.tabs.is_empty() {
-                actions.push(UiAction::CloseTab(self.active_tab));
+                actions.push(UiAction::CloseTab(focused_idx));
             }
         });
     }
@@ -391,10 +530,30 @@ impl NoteFApp {
                 UiAction::OpenNote {
                     note_id,
                     new_tab,
+                    open_in_split,
                     line,
                 } => {
                     if let Some(idx) = self.tabs.iter().position(|t| t.note_id == note_id) {
-                        self.active_tab = idx;
+                        if open_in_split {
+                            if idx != self.active_tab {
+                                self.split_content = SplitContent::Note(idx);
+                                self.focused_pane = FocusedPane::Secondary;
+                                self.center_mode = CenterMode::Editor;
+                            } else if self.tabs.len() > 1 {
+                                let other = if idx == 0 { 1 } else { 0 };
+                                self.active_tab = other;
+                                self.split_content = SplitContent::Note(idx);
+                                self.focused_pane = FocusedPane::Secondary;
+                                self.center_mode = CenterMode::Editor;
+                            } else {
+                                self.focused_pane = FocusedPane::Primary;
+                            }
+                        } else if self.split_content == SplitContent::Note(idx) {
+                            self.focused_pane = FocusedPane::Secondary;
+                        } else {
+                            self.active_tab = idx;
+                            self.focused_pane = FocusedPane::Primary;
+                        }
                         if let Some(l) = line {
                             self.tabs[idx].scroll_to_line = Some(l);
                         }
@@ -405,35 +564,32 @@ impl NoteFApp {
                         let _ = self.worker.send(WorkerCommand::LoadNote {
                             note_id,
                             open_in_new_tab: new_tab,
+                            open_in_split,
                         });
                     }
                 }
                 UiAction::OpenOrCreateTarget {
                     raw_target,
                     new_tab,
+                    open_in_split,
                 } => {
                     let _ = self.worker.send(WorkerCommand::OpenOrCreateTarget {
                         raw_target,
                         open_in_new_tab: new_tab,
+                        open_in_split,
                     });
                 }
                 UiAction::SelectTab(idx) => {
                     if idx < self.tabs.len() {
-                        self.active_tab = idx;
-                    }
-                }
-                UiAction::CloseTab(idx) => {
-                    if idx < self.tabs.len() {
-                        self.tabs.remove(idx);
-                        if self.tabs.is_empty() {
-                            self.active_tab = 0;
-                        } else if idx < self.active_tab {
-                            self.active_tab -= 1;
-                        } else if self.active_tab >= self.tabs.len() {
-                            self.active_tab = self.tabs.len() - 1;
+                        if self.split_content == SplitContent::Note(idx) {
+                            self.focused_pane = FocusedPane::Secondary;
+                        } else {
+                            self.active_tab = idx;
+                            self.focused_pane = FocusedPane::Primary;
                         }
                     }
                 }
+                UiAction::CloseTab(idx) => self.close_tab_at(idx),
                 UiAction::SaveActiveNote => self.save_active_tab(),
                 UiAction::OpenNewNotePrompt => {
                     if self.vault.is_some() {
@@ -492,7 +648,8 @@ impl NoteFApp {
                 UiAction::TriggerSearch => self.dispatch_search(),
                 UiAction::RebuildGraph => self.dispatch_build_graph(),
                 UiAction::JumpToLine(line) => {
-                    if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                    let focused_idx = self.focused_tab_index();
+                    if let Some(tab) = self.tabs.get_mut(focused_idx) {
                         tab.scroll_to_line = Some(line);
                     }
                 }
@@ -634,7 +791,8 @@ impl NoteFApp {
                 }
                 UiAction::StartInlineRenameActiveNote => {
                     if self.sidebar_open {
-                        if let Some(tab) = self.tabs.get(self.active_tab) {
+                        let focused_idx = self.focused_tab_index();
+                        if let Some(tab) = self.tabs.get(focused_idx) {
                             let mut acc = String::new();
                             if let Some((dir, _)) = tab.rel_path.rsplit_once('/') {
                                 for seg in dir.split('/') {
@@ -657,6 +815,125 @@ impl NoteFApp {
                         }
                     }
                 }
+                UiAction::ToggleReadingMode => {
+                    let focused_idx = self.focused_tab_index();
+                    let eval_target = if let Some(tab) = self.tabs.get_mut(focused_idx) {
+                        tab.reading_mode = !tab.reading_mode;
+                        if tab.reading_mode && (tab.dirty || tab_has_query_blocks(tab)) {
+                            Some((tab.note_id, tab.buffer.clone()))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((note_id, content)) = eval_target {
+                        self.dispatch_evaluate_query_blocks(note_id, content);
+                    }
+                }
+                UiAction::LinkUnlinkedMention {
+                    source_note_id,
+                    target_note_id,
+                    byte_range,
+                    matched_text,
+                } => {
+                    if let Some(dirty_tab) = self
+                        .tabs
+                        .iter()
+                        .find(|t| t.note_id == source_note_id && t.dirty)
+                    {
+                        self.banner = Some((
+                            false,
+                            format!(
+                                "Save `{}` (Ctrl+S) before linking unlinked mentions inside it.",
+                                dirty_tab.rel_path
+                            ),
+                        ));
+                    } else {
+                        let _ = self.worker.send(WorkerCommand::LinkUnlinkedMention {
+                            source_note_id,
+                            target_note_id,
+                            byte_range,
+                            matched_text,
+                        });
+                    }
+                }
+                UiAction::ToggleSplitPane => {
+                    if self.split_content != SplitContent::None {
+                        self.split_content = SplitContent::None;
+                        self.focused_pane = FocusedPane::Primary;
+                    } else if self.center_mode == CenterMode::Graph {
+                        self.center_mode = CenterMode::Editor;
+                        self.split_content = SplitContent::Graph;
+                        self.focused_pane = FocusedPane::Secondary;
+                        self.dispatch_build_graph();
+                    } else if self.tabs.len() >= 2 {
+                        let split_idx = if self.active_tab + 1 < self.tabs.len() {
+                            self.active_tab + 1
+                        } else {
+                            self.active_tab - 1
+                        };
+                        self.split_content = SplitContent::Note(split_idx);
+                        self.focused_pane = FocusedPane::Secondary;
+                    } else {
+                        self.split_content = SplitContent::Graph;
+                        self.focused_pane = FocusedPane::Secondary;
+                        self.dispatch_build_graph();
+                    }
+                }
+                UiAction::CloseSplitPane => {
+                    self.split_content = SplitContent::None;
+                    self.focused_pane = FocusedPane::Primary;
+                }
+                UiAction::FocusPane(pane) => {
+                    if pane == FocusedPane::Secondary && self.split_content == SplitContent::None {
+                        self.focused_pane = FocusedPane::Primary;
+                    } else {
+                        self.focused_pane = pane;
+                    }
+                }
+            }
+        }
+    }
+
+    fn close_tab_at(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        let prev_split = self.split_content;
+        self.tabs.remove(idx);
+
+        if self.tabs.is_empty() {
+            self.active_tab = 0;
+            if matches!(self.split_content, SplitContent::Note(_)) {
+                self.split_content = SplitContent::None;
+            }
+            self.focused_pane = FocusedPane::Primary;
+            return;
+        }
+
+        if idx < self.active_tab {
+            self.active_tab -= 1;
+        } else if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
+        }
+
+        if let SplitContent::Note(split_idx) = prev_split {
+            if idx == split_idx {
+                self.split_content = SplitContent::None;
+                self.focused_pane = FocusedPane::Primary;
+            } else {
+                let new_split = if idx < split_idx {
+                    split_idx - 1
+                } else {
+                    split_idx
+                };
+                if new_split == self.active_tab || new_split >= self.tabs.len() {
+                    self.split_content = SplitContent::None;
+                    self.focused_pane = FocusedPane::Primary;
+                } else {
+                    self.split_content = SplitContent::Note(new_split);
+                }
             }
         }
     }
@@ -666,10 +943,20 @@ impl NoteFApp {
         F: Fn(&OpenTab) -> bool,
     {
         let active_id = self.tabs.get(self.active_tab).map(|t| t.note_id);
+        let split_id = match self.split_content {
+            SplitContent::Note(s) => self.tabs.get(s).map(|t| t.note_id),
+            _ => None,
+        };
         self.tabs.retain(|t| !predicate(t));
         if self.tabs.is_empty() {
             self.active_tab = 0;
-        } else if let Some(prev_id) = active_id {
+            if matches!(self.split_content, SplitContent::Note(_)) {
+                self.split_content = SplitContent::None;
+            }
+            self.focused_pane = FocusedPane::Primary;
+            return;
+        }
+        if let Some(prev_id) = active_id {
             if let Some(new_idx) = self.tabs.iter().position(|t| t.note_id == prev_id) {
                 self.active_tab = new_idx;
             } else if self.active_tab >= self.tabs.len() {
@@ -678,10 +965,25 @@ impl NoteFApp {
         } else if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
         }
+
+        if let Some(sid) = split_id {
+            if let Some(new_split) = self.tabs.iter().position(|t| t.note_id == sid) {
+                if new_split == self.active_tab {
+                    self.split_content = SplitContent::None;
+                    self.focused_pane = FocusedPane::Primary;
+                } else {
+                    self.split_content = SplitContent::Note(new_split);
+                }
+            } else {
+                self.split_content = SplitContent::None;
+                self.focused_pane = FocusedPane::Primary;
+            }
+        }
     }
 
     fn save_active_tab(&mut self) {
-        let Some(tab) = self.tabs.get(self.active_tab) else {
+        let focused_idx = self.focused_tab_index();
+        let Some(tab) = self.tabs.get(focused_idx) else {
             return;
         };
         let content_hash = fnv1a_64(tab.buffer.as_bytes());
@@ -711,12 +1013,33 @@ impl NoteFApp {
     }
 
     fn dispatch_build_graph(&self) {
-        let focus_note = self.tabs.get(self.active_tab).map(|t| t.note_id);
+        let focus_note = self.tabs.get(self.focused_tab_index()).map(|t| t.note_id);
         let _ = self.worker.send(WorkerCommand::BuildGraph {
             focus_note,
             config: self.graph_config.clone(),
         });
     }
+
+    fn dispatch_evaluate_query_blocks(&mut self, note_id: NoteId, content: String) {
+        self.query_request_id = self.query_request_id.wrapping_add(1);
+        let req_id = self.query_request_id;
+        for tab in &mut self.tabs {
+            if tab.note_id == note_id {
+                tab.query_request_id = req_id;
+            }
+        }
+        let _ = self.worker.send(WorkerCommand::EvaluateQueryBlocks {
+            note_id,
+            request_id: req_id,
+            content,
+        });
+    }
+}
+
+fn tab_has_query_blocks(tab: &OpenTab) -> bool {
+    !tab.query_blocks.is_empty()
+        || (tab.buffer.contains("notef-query")
+            && !extract_notef_query_blocks(&tab.buffer).is_empty())
 }
 
 impl eframe::App for NoteFApp {
@@ -769,13 +1092,15 @@ impl eframe::App for NoteFApp {
                     ui,
                     self.sidebar_open,
                     self.center_mode,
+                    self.split_content != SplitContent::None,
                     self.quick_switcher.is_open,
                     &mut actions,
                 );
             });
 
         // 2. 24px Bottom Telemetry Status Bar
-        let active_tab_ref = self.tabs.get(self.active_tab);
+        let focused_idx = self.focused_tab_index();
+        let active_tab_ref = self.tabs.get(focused_idx);
         Panel::bottom("notef_status_bar")
             .exact_size(STATUS_BAR_HEIGHT)
             .frame(panel_frame(BG_PANEL))
@@ -794,7 +1119,7 @@ impl eframe::App for NoteFApp {
         // 3. Collapsible 260px Vault Explorer
         if self.sidebar_open {
             if let Some(vault) = &self.vault {
-                let active_id = self.tabs.get(self.active_tab).map(|t| t.note_id);
+                let active_id = self.tabs.get(focused_idx).map(|t| t.note_id);
                 Panel::left("notef_vault_explorer")
                     .default_size(SIDEBAR_WIDTH)
                     .size_range(190.0..=380.0)
@@ -812,20 +1137,25 @@ impl eframe::App for NoteFApp {
             }
         }
 
-        // 4. Collapsible 280px Right Outline & Linked Mentions Inspector
+        // 4. Collapsible 280px Right Outline, Linked & Unlinked Mentions Inspector
         if self.inspector_open && self.center_mode == CenterMode::Editor {
-            let active_tab_ref = self.tabs.get(self.active_tab);
+            let active_tab_ref = self.tabs.get(focused_idx);
             Panel::right("notef_inspector")
                 .default_size(INSPECTOR_WIDTH)
                 .size_range(220.0..=400.0)
                 .frame(panel_frame(BG_PANEL))
                 .show_separator_line(true)
                 .show(ui, |ui| {
-                    render_inspector_panel(ui, active_tab_ref, &mut actions);
+                    render_inspector_panel(
+                        ui,
+                        active_tab_ref,
+                        &mut self.unlinked_mentions_expanded,
+                        &mut actions,
+                    );
                 });
         }
 
-        // 5. Center Workspace (Tab Strip + Editor or Knowledge Graph)
+        // 5. Center Workspace (Tab Strip + Editor / Split Research Pane or Knowledge Graph)
         CentralPanel::no_frame().show(ui, |ui| {
             if let Some((is_error, msg)) = &self.banner {
                 render_banner(ui, *is_error, msg, &mut actions);
@@ -840,7 +1170,9 @@ impl eframe::App for NoteFApp {
                         ui,
                         &mut self.tabs,
                         self.active_tab,
+                        focused_idx,
                         self.center_mode,
+                        self.split_content,
                         self.inspector_open,
                         self.graph_sim.nodes.len(),
                         &mut actions,
@@ -857,18 +1189,299 @@ impl eframe::App for NoteFApp {
                     );
                 }
                 CenterMode::Editor => {
-                    if let (Some(vault), Some(tab)) =
-                        (&self.vault, self.tabs.get_mut(self.active_tab))
-                    {
-                        render_editor_pane(ui, tab, vault, &mut actions);
-                    } else {
-                        render_empty_editor_state(ui, &mut actions);
-                    }
+                    self.render_editor_or_split_workspace(ui, &mut actions);
                 }
             });
         });
 
         self.process_actions(actions);
+    }
+}
+
+impl NoteFApp {
+    fn render_editor_or_split_workspace(&mut self, ui: &mut Ui, actions: &mut Vec<UiAction>) {
+        let Some(vault) = self.vault.as_ref() else {
+            render_empty_editor_state(ui, actions);
+            return;
+        };
+
+        let split_mode = match self.split_content {
+            SplitContent::None => None,
+            SplitContent::Graph => Some(SplitContent::Graph),
+            SplitContent::Note(split_idx) => {
+                if split_idx < self.tabs.len() && split_idx != self.active_tab {
+                    Some(SplitContent::Note(split_idx))
+                } else {
+                    self.split_content = SplitContent::None;
+                    self.focused_pane = FocusedPane::Primary;
+                    None
+                }
+            }
+        };
+
+        let Some(active_split) = split_mode else {
+            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                render_editor_pane(ui, tab, vault, actions);
+            } else {
+                render_empty_editor_state(ui, actions);
+            }
+            return;
+        };
+
+        let avail = ui.available_rect_before_wrap();
+        let divider_w = 5.0;
+        let usable_w = (avail.width() - divider_w).max(200.0);
+        let left_w = (usable_w * self.split_ratio).clamp(usable_w * 0.25, usable_w * 0.75);
+        let right_w = (usable_w - left_w).max(100.0);
+
+        let left_rect = Rect::from_min_size(avail.min, Vec2::new(left_w, avail.height()));
+        let div_rect = Rect::from_min_size(
+            Pos2::new(left_rect.right(), avail.top()),
+            Vec2::new(divider_w, avail.height()),
+        );
+        let right_rect = Rect::from_min_size(
+            Pos2::new(div_rect.right(), avail.top()),
+            Vec2::new(right_w, avail.height()),
+        );
+
+        if ui.input(|i| i.pointer.primary_pressed()) {
+            if let Some(pos) = ui.ctx().pointer_latest_pos() {
+                if left_rect.contains(pos) && self.focused_pane != FocusedPane::Primary {
+                    actions.push(UiAction::FocusPane(FocusedPane::Primary));
+                } else if right_rect.contains(pos) && self.focused_pane != FocusedPane::Secondary {
+                    actions.push(UiAction::FocusPane(FocusedPane::Secondary));
+                }
+            }
+        }
+
+        // Left / Primary Pane
+        ui.scope_builder(UiBuilder::new().max_rect(left_rect), |ui| {
+            ui.set_clip_rect(left_rect);
+            let left_label = self
+                .tabs
+                .get(self.active_tab)
+                .map(|t| {
+                    if t.dirty {
+                        format!("{} *", t.rel_path)
+                    } else {
+                        t.rel_path.clone()
+                    }
+                })
+                .unwrap_or_else(|| "Empty".to_string());
+            render_split_mini_header(
+                ui,
+                &left_label,
+                self.focused_pane == FocusedPane::Primary,
+                false,
+                FocusedPane::Primary,
+                actions,
+            );
+            match active_split {
+                SplitContent::Note(split_idx) => {
+                    if let Some((left_tab, _)) =
+                        get_two_tabs_mut(&mut self.tabs, self.active_tab, split_idx)
+                    {
+                        render_editor_pane(ui, left_tab, vault, actions);
+                    } else {
+                        render_empty_editor_state(ui, actions);
+                    }
+                }
+                SplitContent::Graph => {
+                    if let Some(left_tab) = self.tabs.get_mut(self.active_tab) {
+                        render_editor_pane(ui, left_tab, vault, actions);
+                    } else {
+                        render_empty_editor_state(ui, actions);
+                    }
+                }
+                SplitContent::None => {}
+            }
+        });
+
+        // Draggable Divider
+        let div_resp = ui.interact(
+            div_rect,
+            Id::unique("notef_split_divider"),
+            Sense::click_and_drag(),
+        );
+        let div_color = if div_resp.hovered() || div_resp.dragged() {
+            BORDER_FOCUS
+        } else {
+            BORDER_HAIRLINE
+        };
+        ui.painter().rect_filled(div_rect, 0.0, BG_CANVAS);
+        ui.painter().vline(
+            div_rect.center().x,
+            div_rect.y_range(),
+            Stroke::new(1.0, div_color),
+        );
+        if div_resp.hovered() || div_resp.dragged() {
+            ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+        }
+        if div_resp.dragged() {
+            let delta = div_resp.drag_delta().x;
+            self.split_ratio = ((self.split_ratio * usable_w + delta) / usable_w).clamp(0.25, 0.75);
+        }
+        if div_resp.double_clicked() {
+            self.split_ratio = 0.5;
+        }
+
+        // Right / Secondary Split Research Pane
+        ui.scope_builder(UiBuilder::new().max_rect(right_rect), |ui| {
+            ui.set_clip_rect(right_rect);
+            let right_label = match active_split {
+                SplitContent::Note(split_idx) => self
+                    .tabs
+                    .get(split_idx)
+                    .map(|t| {
+                        if t.dirty {
+                            format!("{} *", t.rel_path)
+                        } else {
+                            t.rel_path.clone()
+                        }
+                    })
+                    .unwrap_or_else(|| "Empty".to_string()),
+                SplitContent::Graph => {
+                    format!("Knowledge Graph ({} nodes)", self.graph_sim.nodes.len())
+                }
+                SplitContent::None => String::new(),
+            };
+            render_split_mini_header(
+                ui,
+                &right_label,
+                self.focused_pane == FocusedPane::Secondary,
+                true,
+                FocusedPane::Secondary,
+                actions,
+            );
+            match active_split {
+                SplitContent::Note(split_idx) => {
+                    if let Some((_, right_tab)) =
+                        get_two_tabs_mut(&mut self.tabs, self.active_tab, split_idx)
+                    {
+                        render_editor_pane(ui, right_tab, vault, actions);
+                    }
+                }
+                SplitContent::Graph => {
+                    render_graph_view(ui, &mut self.graph_sim, &mut self.graph_config, actions);
+                }
+                SplitContent::None => {}
+            }
+        });
+    }
+}
+
+fn get_two_tabs_mut(
+    tabs: &mut [OpenTab],
+    left_idx: usize,
+    right_idx: usize,
+) -> Option<(&mut OpenTab, &mut OpenTab)> {
+    if left_idx == right_idx || left_idx >= tabs.len() || right_idx >= tabs.len() {
+        return None;
+    }
+    if left_idx < right_idx {
+        let (head, tail) = tabs.split_at_mut(right_idx);
+        Some((&mut head[left_idx], &mut tail[0]))
+    } else {
+        let (head, tail) = tabs.split_at_mut(left_idx);
+        Some((&mut tail[0], &mut head[right_idx]))
+    }
+}
+
+fn render_split_mini_header(
+    ui: &mut Ui,
+    label: &str,
+    focused: bool,
+    show_close: bool,
+    pane: FocusedPane,
+    actions: &mut Vec<UiAction>,
+) {
+    let width = ui.available_width();
+    let (header_rect, header_resp) =
+        ui.allocate_exact_size(Vec2::new(width, SPLIT_HEADER_HEIGHT), Sense::click());
+    let bg = if focused { BG_ELEVATED } else { BG_PANEL };
+    ui.painter().rect_filled(header_rect, 0.0, bg);
+    ui.painter().hline(
+        header_rect.x_range(),
+        header_rect.bottom(),
+        Stroke::new(1.0, BORDER_HAIRLINE),
+    );
+    if focused {
+        let top_bar = Rect::from_min_size(header_rect.min, Vec2::new(header_rect.width(), 2.0));
+        ui.painter().rect_filled(top_bar, 0.0, BORDER_FOCUS);
+    }
+    if header_resp.clicked() {
+        actions.push(UiAction::FocusPane(pane));
+    }
+
+    let right_reserve = if show_close {
+        28.0
+    } else if focused {
+        58.0
+    } else {
+        8.0
+    };
+    let text_color = if focused {
+        TEXT_PRIMARY
+    } else {
+        TEXT_SECONDARY
+    };
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        label.to_string(),
+        FontId::new(FONT_MONO_SIZE, FontFamily::Monospace),
+        text_color,
+    );
+    job.wrap.max_width = (header_rect.width() - right_reserve - SPACE_SM * 2.0).max(40.0);
+    job.wrap.max_rows = 1;
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    ui.painter().galley(
+        Pos2::new(
+            header_rect.left() + SPACE_SM,
+            header_rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        text_color,
+    );
+
+    if show_close {
+        let close_rect = Rect::from_center_size(
+            Pos2::new(header_rect.right() - 14.0, header_rect.center().y),
+            Vec2::new(20.0, 20.0),
+        );
+        let close_resp = ui.interact(
+            close_rect,
+            Id::unique("notef_close_split_btn"),
+            Sense::click(),
+        );
+        if close_resp.hovered() {
+            ui.painter().rect_filled(close_rect, RADIUS_FOUR, BG_PANEL);
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        ui.painter().text(
+            close_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "\u{00d7}",
+            FontId::new(14.0, FontFamily::Monospace),
+            if close_resp.hovered() {
+                ACCENT_LINK
+            } else {
+                TEXT_MUTED
+            },
+        );
+        if close_resp
+            .on_hover_text("Close Split Research Pane")
+            .clicked()
+        {
+            actions.push(UiAction::CloseSplitPane);
+        }
+    } else if focused {
+        let badge_pos = Pos2::new(header_rect.right() - SPACE_SM, header_rect.center().y);
+        ui.painter().text(
+            badge_pos,
+            egui::Align2::RIGHT_CENTER,
+            "PRIMARY",
+            FontId::new(10.0, FontFamily::Monospace),
+            ACCENT_WARN,
+        );
     }
 }
 
@@ -970,5 +1583,239 @@ fn reveal_in_file_explorer(abs_path: &Path) -> Result<(), String> {
             .spawn()
             .map(|_| ())
             .map_err(|e| format!("Failed to launch file manager: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use notef_core::{NoteIndex, UpsertOutcome};
+
+    fn make_tab(id: NoteId, rel_path: &str, dirty: bool) -> OpenTab {
+        OpenTab {
+            note_id: id,
+            rel_path: rel_path.to_string(),
+            title: rel_path.to_string(),
+            buffer: format!("# {rel_path}\n"),
+            saved_hash: if dirty {
+                0
+            } else {
+                fnv1a_64(format!("# {rel_path}\n").as_bytes())
+            },
+            dirty,
+            reading_mode: false,
+            frontmatter_expanded: false,
+            headings: Vec::new(),
+            tags: Vec::new(),
+            frontmatter_entries: Vec::new(),
+            backlinks: Vec::new(),
+            unlinked_mentions: Vec::new(),
+            query_blocks: Vec::new(),
+            query_request_id: 0,
+            scroll_to_line: None,
+            layout_cache: None,
+        }
+    }
+
+    fn make_detail(id: NoteId, rel_path: &str) -> NoteDetail {
+        let content = format!("# {rel_path}\n");
+        NoteDetail {
+            id,
+            rel_path: rel_path.to_string(),
+            title: rel_path.to_string(),
+            content_hash: fnv1a_64(content.as_bytes()),
+            content,
+            headings: Vec::new(),
+            tags: Vec::new(),
+            frontmatter_entries: Vec::new(),
+            backlinks: Vec::new(),
+            unlinked_mentions: Vec::new(),
+            query_blocks: Vec::new(),
+        }
+    }
+
+    fn test_app_with_tabs(specs: &[(&str, bool)]) -> (NoteFApp, NoteIndex) {
+        let mut idx = NoteIndex::new();
+        let mut tabs = Vec::with_capacity(specs.len());
+        for (path, dirty) in specs {
+            let id = match idx.upsert_note(path, "# test", 0) {
+                UpsertOutcome::Inserted { id }
+                | UpsertOutcome::Updated { id }
+                | UpsertOutcome::Unchanged { id } => id,
+            };
+            tabs.push(make_tab(id, path, *dirty));
+        }
+        let worker = VaultWorkerHandle::spawn(None).expect("spawn test worker");
+        let app = NoteFApp {
+            worker,
+            vault: None,
+            tabs,
+            active_tab: 0,
+            center_mode: CenterMode::Editor,
+            split_content: SplitContent::None,
+            focused_pane: FocusedPane::Primary,
+            split_ratio: 0.5,
+            sidebar_open: true,
+            inspector_open: true,
+            unlinked_mentions_expanded: true,
+            explorer: ExplorerState::default(),
+            quick_switcher: QuickSwitcherState::default(),
+            new_note_prompt: NewNotePromptState::default(),
+            new_folder_prompt: NewFolderPromptState::default(),
+            delete_prompt: DeletePromptState::default(),
+            export_modal: ExportModalState::default(),
+            graph_config: GraphConfig::default(),
+            graph_sim: GraphSimulation::default(),
+            banner: None,
+            last_save_dispatch: None,
+            pending_scroll_line: None,
+            query_request_id: 0,
+        };
+        (app, idx)
+    }
+
+    #[test]
+    fn get_two_tabs_mut_enforces_distinct_indices_without_cloning() {
+        let (mut app, _) = test_app_with_tabs(&[("a.md", false), ("b.md", false), ("c.md", false)]);
+        assert!(get_two_tabs_mut(&mut app.tabs, 1, 1).is_none());
+        assert!(get_two_tabs_mut(&mut app.tabs, 0, 5).is_none());
+
+        let (left, right) = get_two_tabs_mut(&mut app.tabs, 2, 0).expect("distinct indices");
+        assert_eq!(left.rel_path, "c.md");
+        assert_eq!(right.rel_path, "a.md");
+        left.buffer.push_str("edited");
+        assert!(app.tabs[2].buffer.ends_with("edited"));
+    }
+
+    #[test]
+    fn close_tab_and_select_tab_preserve_split_invariants() {
+        let (mut app, _) = test_app_with_tabs(&[("a.md", false), ("b.md", true), ("c.md", false)]);
+        app.active_tab = 1;
+        app.split_content = SplitContent::Note(2);
+
+        // Selecting the already-split tab focuses Secondary without duplicating into Primary
+        app.process_actions(vec![UiAction::SelectTab(2)]);
+        assert_eq!(app.active_tab, 1);
+        assert_eq!(app.focused_pane, FocusedPane::Secondary);
+
+        // Closing tab below both active_tab and split_idx shifts both indices cleanly
+        app.close_tab_at(0);
+        assert_eq!(app.active_tab, 0);
+        assert_eq!(app.split_content, SplitContent::Note(1));
+        assert!(app.tabs[0].dirty);
+
+        // Closing the active tab collapses into split_idx, resetting split cleanly without losing buffer
+        app.close_tab_at(0);
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.tabs[0].rel_path, "c.md");
+        assert_eq!(app.split_content, SplitContent::None);
+        assert_eq!(app.focused_pane, FocusedPane::Primary);
+    }
+
+    #[test]
+    fn focused_tab_routing_and_dirty_link_guard() {
+        let (mut app, mut idx) = test_app_with_tabs(&[("a.md", false), ("b.md", true)]);
+        app.active_tab = 0;
+        app.split_content = SplitContent::Note(1);
+        app.focused_pane = FocusedPane::Secondary;
+
+        assert_eq!(app.focused_tab_index(), 1);
+        app.process_actions(vec![UiAction::JumpToLine(42)]);
+        assert_eq!(app.tabs[1].scroll_to_line, Some(42));
+        assert_eq!(app.tabs[0].scroll_to_line, None);
+
+        // Dirty source buffer rejects LinkUnlinkedMention with non-destructive warning banner
+        let src_id = app.tabs[1].note_id;
+        let tgt_id = app.tabs[0].note_id;
+        app.process_actions(vec![UiAction::LinkUnlinkedMention {
+            source_note_id: src_id,
+            target_note_id: tgt_id,
+            byte_range: 0..2,
+            matched_text: "# ".to_string(),
+        }]);
+        let (is_err, msg) = app.banner.as_ref().expect("warning banner");
+        assert!(!is_err);
+        assert!(msg.contains("Save `b.md`"));
+
+        // Opening a third note into split keeps active_tab != split_idx
+        let c_id = match idx.upsert_note("c.md", "# c", 0) {
+            UpsertOutcome::Inserted { id }
+            | UpsertOutcome::Updated { id }
+            | UpsertOutcome::Unchanged { id } => id,
+        };
+        app.open_detail_in_tab(make_detail(c_id, "c.md"), true, true, None);
+        assert_eq!(app.split_content, SplitContent::Note(2));
+        assert_ne!(app.active_tab, 2);
+        assert_eq!(app.focused_pane, FocusedPane::Secondary);
+    }
+
+    #[test]
+    fn vault_updated_refreshes_open_single_pane_tab_and_split_switches_from_graph() {
+        let temp_root =
+            std::env::temp_dir().join(format!("notef_app_refresh_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        std::fs::create_dir_all(&temp_root).expect("create temp vault");
+        std::fs::write(temp_root.join("alpha.md"), "# Alpha\nCore note.\n").expect("write alpha");
+        std::fs::write(temp_root.join("beta.md"), "# Beta\nMentions Alpha.\n").expect("write beta");
+
+        let (mut app, _) = test_app_with_tabs(&[]);
+        app.worker
+            .send(WorkerCommand::OpenVault(temp_root.clone()))
+            .expect("open vault");
+        let snapshot = loop {
+            match app
+                .worker
+                .recv_timeout(Duration::from_secs(3))
+                .expect("wait VaultLoaded")
+            {
+                WorkerEvent::VaultLoaded {
+                    snapshot,
+                    first_note,
+                    warnings,
+                } => {
+                    let s_clone = snapshot.clone();
+                    app.apply_worker_event(WorkerEvent::VaultLoaded {
+                        snapshot,
+                        first_note,
+                        warnings,
+                    });
+                    break s_clone;
+                }
+                _ => continue,
+            }
+        };
+
+        assert_eq!(app.split_content, SplitContent::None);
+        assert_eq!(app.tabs.len(), 1);
+        app.tabs[0].unlinked_mentions.clear();
+
+        // Simulate VaultUpdated with empty updated_details in single-pane mode:
+        // app must unconditionally dispatch RefreshNoteDetail for the open tab.
+        app.apply_worker_event(WorkerEvent::VaultUpdated {
+            snapshot,
+            updated_details: Vec::new(),
+        });
+
+        let mut refreshed = false;
+        for _ in 0..6 {
+            if let Ok(WorkerEvent::NoteDetailRefreshed(detail)) =
+                app.worker.recv_timeout(Duration::from_secs(2))
+            {
+                app.apply_worker_event(WorkerEvent::NoteDetailRefreshed(detail));
+                refreshed = true;
+                break;
+            }
+        }
+        assert!(refreshed);
+        assert_eq!(app.tabs[0].unlinked_mentions.len(), 1);
+
+        // Also verify open_in_split on single-tab app resets CenterMode::Graph -> Editor
+        app.center_mode = CenterMode::Graph;
+        let only_id = app.tabs[0].note_id;
+        app.open_detail_in_tab(make_detail(only_id, "alpha.md"), false, true, None);
+        assert_eq!(app.center_mode, CenterMode::Editor);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&temp_root);
     }
 }

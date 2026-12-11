@@ -5,12 +5,13 @@ pub mod graph;
 pub mod quick_switcher;
 pub mod workspace;
 
+use std::ops::Range;
 use std::path::PathBuf;
 
-use notef_core::{NoteId, OwnedHeading, SearchMode, SearchResponse};
+use notef_core::{NoteId, OwnedHeading, SearchMode, SearchResponse, UnlinkedMention};
 
 use crate::export::ExportFormat;
-use crate::worker::BacklinkPreview;
+use crate::worker::{BacklinkPreview, EvaluatedQueryBlock};
 
 /// Active center pane mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -20,6 +21,28 @@ pub enum CenterMode {
     Editor,
     /// Interactive Knowledge Graph canvas.
     Graph,
+}
+
+/// Content rendered inside the secondary (right) Split Research Pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SplitContent {
+    /// Split pane is closed.
+    #[default]
+    None,
+    /// Split pane renders the open tab at index `usize`.
+    Note(usize),
+    /// Split pane renders a live Knowledge Graph synchronized with the vault.
+    Graph,
+}
+
+/// Which workspace pane currently owns keyboard, toolbar, and inspector focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FocusedPane {
+    /// Left / primary editor pane.
+    #[default]
+    Primary,
+    /// Right / secondary split research pane.
+    Secondary,
 }
 
 /// Cached `LayoutJob` for a note buffer to avoid re-tokenizing unchanged frames.
@@ -64,6 +87,12 @@ pub struct OpenTab {
     pub frontmatter_entries: Vec<(String, Vec<String>)>,
     /// Incoming backlink previews.
     pub backlinks: Vec<BacklinkPreview>,
+    /// Unlinked prose mentions of this note found across the vault.
+    pub unlinked_mentions: Vec<UnlinkedMention>,
+    /// Pre-evaluated `notef-query` blocks for Reading View.
+    pub query_blocks: Vec<EvaluatedQueryBlock>,
+    /// Monotonic request ID for the latest in-flight query block evaluation.
+    pub query_request_id: u64,
     /// Pending 1-based line scroll target from Outline / Backlinks.
     pub scroll_to_line: Option<u32>,
     /// Memoized syntax-highlighted `LayoutJob`.
@@ -191,12 +220,14 @@ pub struct ExportModalState {
 /// High-level actions emitted by views and processed by `NoteFApp`.
 #[derive(Debug, Clone)]
 pub enum UiAction {
-    /// Open a note by ID in the active tab or a new tab.
+    /// Open a note by ID in the active tab, a new tab, or the split pane.
     OpenNote {
         /// Target note ID.
         note_id: NoteId,
         /// Open in a separate tab when `true`.
         new_tab: bool,
+        /// Open in the secondary split pane when `true`.
+        open_in_split: bool,
         /// Optional 1-based line to jump to.
         line: Option<u32>,
     },
@@ -206,6 +237,8 @@ pub enum UiAction {
         raw_target: String,
         /// Open in a new tab when `true`.
         new_tab: bool,
+        /// Open in the secondary split pane when `true`.
+        open_in_split: bool,
     },
     /// Switch active editor tab by index.
     SelectTab(usize),
@@ -319,4 +352,23 @@ pub enum UiAction {
     },
     /// Begin inline rename in the Vault Explorer for the active note.
     StartInlineRenameActiveNote,
+    /// Toggle Reading / Edit mode on the active note tab.
+    ToggleReadingMode,
+    /// Convert an unlinked prose mention into a `[[wikilink]]` on disk.
+    LinkUnlinkedMention {
+        /// Source note ID containing the prose mention.
+        source_note_id: NoteId,
+        /// Target note ID being linked to.
+        target_note_id: NoteId,
+        /// Exact UTF-8 byte range in the source note.
+        byte_range: Range<usize>,
+        /// Expected matched text at `byte_range`.
+        matched_text: String,
+    },
+    /// Toggle the Split Research Pane on or off.
+    ToggleSplitPane,
+    /// Close the Split Research Pane without discarding open tabs or unsaved edits.
+    CloseSplitPane,
+    /// Move focus to the Primary or Secondary pane.
+    FocusPane(FocusedPane),
 }

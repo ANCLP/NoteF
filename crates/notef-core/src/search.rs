@@ -184,6 +184,21 @@ impl SearchIndex {
         }
     }
 
+    /// Hydrates a [`SearchIndex`] with metadata only (`title`, `rel_path`, `headings`, `tags`)
+    /// from [`NoteIndex`] without reading note bodies from disk.
+    ///
+    /// Immediately powers `Notes`, `Headings`, `Tags`, and metadata `All` queries; bodies can
+    /// later be filled incrementally via [`SearchIndex::upsert_note`].
+    pub fn hydrate_metadata(&mut self, note_index: &NoteIndex) {
+        self.clear();
+        let count = note_index.len();
+        self.docs.reserve(count);
+        self.active_ids.reserve(count);
+        for record in note_index.iter_notes() {
+            self.upsert_note(record, "");
+        }
+    }
+
     /// Incrementally inserts or updates `record` and `content` in `O(doc_tokens * log V)` time.
     pub fn upsert_note(&mut self, record: &NoteRecord, content: &str) {
         let id = record.id;
@@ -1840,5 +1855,55 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn hydrate_metadata_powers_queries_and_allows_incremental_body_upsert() {
+        let mut ni = NoteIndex::new();
+        let body = "---\ntags: [perf, cache]\n---\n# Instant Cold Start\n## Wire Format\nSecret body token: xylophone.";
+        let id = match ni.upsert_note("arch/cache.md", body, 42) {
+            UpsertOutcome::Inserted { id } => id,
+            _ => panic!("expected insert"),
+        };
+
+        let mut si = SearchIndex::new();
+        si.hydrate_metadata(&ni);
+        assert_eq!(si.len(), 1);
+
+        // Notes, Headings, Tags, and metadata All queries work before body hydration.
+        assert_eq!(
+            si.search(SearchQuery {
+                text: "instant",
+                mode: SearchMode::Notes,
+                limit: 10
+            })
+            .total_matches,
+            1
+        );
+        assert_eq!(
+            si.search(SearchQuery {
+                text: "wire",
+                mode: SearchMode::Headings,
+                limit: 10
+            })
+            .total_matches,
+            1
+        );
+        assert_eq!(
+            si.search(SearchQuery {
+                text: "cache",
+                mode: SearchMode::Tags,
+                limit: 10
+            })
+            .total_matches,
+            1
+        );
+        assert_eq!(si.search(SearchQuery::new("instant")).total_matches, 1);
+        assert_eq!(si.search(SearchQuery::new("xylophone")).total_matches, 0);
+
+        // Incremental body hydration enables full-text body search cleanly.
+        let rec = ni.get_note(id).expect("record exists");
+        si.upsert_note(rec, body);
+        assert_eq!(si.search(SearchQuery::new("xylophone")).total_matches, 1);
     }
 }
