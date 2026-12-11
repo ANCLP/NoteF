@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = ["crates/notef-core", "crates/notef-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["NoteF Contributors"]
+
+[workspace.dependencies]
+eframe = "0.38.0"
+egui = "0.38.0"
+notify = "8"
+rfd = "0.15"
+thiserror = "2"

@@ -1,0 +1,508 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>NoteF — Knowledge Graph</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "error": "#ffb4ab",
+            "on-tertiary-container": "#452000",
+            "on-error": "#690005",
+            "accent-link": "#38BDF8",
+            "on-secondary-fixed": "#001e2c",
+            "primary": "#c0c1ff",
+            "error-container": "#93000a",
+            "secondary-fixed-dim": "#7bd0ff",
+            "on-primary-container": "#0d0096",
+            "accent-tag": "#34D399",
+            "surface-container-low": "#1b1b23",
+            "accent-warn": "#F59E0B",
+            "surface-dim": "#13131b",
+            "surface": "#13131b",
+            "on-surface": "#e4e1ed",
+            "surface-container-lowest": "#0d0d15",
+            "on-primary": "#1000a9",
+            "on-tertiary-fixed-variant": "#703700",
+            "surface-container": "#1f1f27",
+            "secondary": "#7bd0ff",
+            "background": "#13131b",
+            "primary-container": "#8083ff",
+            "text-primary": "#E6EAF2",
+            "border-focus": "#6366F1",
+            "on-tertiary-fixed": "#301400",
+            "border-hairline": "#242A38",
+            "secondary-fixed": "#c4e7ff",
+            "on-secondary-container": "#00374d",
+            "on-error-container": "#ffdad6",
+            "tertiary-fixed-dim": "#ffb783",
+            "inverse-on-surface": "#303038",
+            "on-secondary": "#00354a",
+            "on-primary-fixed": "#07006c",
+            "on-background": "#e4e1ed",
+            "outline": "#908fa0",
+            "tertiary": "#ffb783",
+            "on-primary-fixed-variant": "#2f2ebe",
+            "surface-tint": "#c0c1ff",
+            "text-muted": "#64748B",
+            "accent-error": "#F87171",
+            "outline-variant": "#464554",
+            "tertiary-container": "#d97721",
+            "primary-fixed-dim": "#c0c1ff",
+            "bg-elevated": "#181C26",
+            "secondary-container": "#00a6e0",
+            "surface-bright": "#393841",
+            "inverse-primary": "#494bd6",
+            "text-secondary": "#94A3B8",
+            "bg-panel": "#11141B",
+            "surface-container-highest": "#34343d",
+            "inverse-surface": "#e4e1ed",
+            "surface-container-high": "#292932",
+            "on-tertiary": "#4f2500",
+            "primary-fixed": "#e1e0ff",
+            "bg-canvas": "#0B0D12",
+            "tertiary-fixed": "#ffdcc5",
+            "on-secondary-fixed-variant": "#004c69",
+            "surface-variant": "#34343d",
+            "bg-hover": "#1F2533",
+            "on-surface-variant": "#c7c4d7"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "margin": "1.5rem",
+            "space-sm": "0.5rem",
+            "space-xl": "1.5rem",
+            "space-xs": "0.25rem",
+            "space-lg": "1rem",
+            "gutter": "1rem",
+            "space-md": "0.75rem"
+          },
+          "fontFamily": {
+            "mono": [
+              "JetBrains Mono"
+            ],
+            "headline-md": [
+              "Inter"
+            ],
+            "body": [
+              "Inter"
+            ],
+            "headline-lg": [
+              "Inter"
+            ],
+            "chrome": [
+              "Inter"
+            ]
+          },
+          "fontSize": {
+            "mono": [
+              "12px",
+              {
+                "lineHeight": "1.4",
+                "fontWeight": "400"
+              }
+            ],
+            "headline-md": [
+              "20px",
+              {
+                "lineHeight": "1.3",
+                "letterSpacing": "-0.015em",
+                "fontWeight": "600"
+              }
+            ],
+            "body": [
+              "15px",
+              {
+                "lineHeight": "1.65",
+                "fontWeight": "400"
+              }
+            ],
+            "headline-lg": [
+              "28px",
+              {
+                "lineHeight": "1.2",
+                "letterSpacing": "-0.025em",
+                "fontWeight": "700"
+              }
+            ],
+            "chrome": [
+              "13px",
+              {
+                "lineHeight": "1.4",
+                "fontWeight": "500"
+              }
+            ]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      font-size: 20px;
+      line-height: 1;
+      user-select: none;
+    }
+
+    input[type="range"].notef-slider {
+      -webkit-appearance: none;
+      appearance: none;
+      height: 3px;
+      background: #242A38;
+      border-radius: 2px;
+      outline: none;
+    }
+
+    input[type="range"].notef-slider::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 11px;
+      height: 11px;
+      border-radius: 2px;
+      background: #6366F1;
+      cursor: pointer;
+      border: 1px solid #c0c1ff;
+    }
+
+    input[type="range"].notef-slider::-moz-range-thumb {
+      width: 11px;
+      height: 11px;
+      border-radius: 2px;
+      background: #6366F1;
+      cursor: pointer;
+      border: 1px solid #c0c1ff;
+    }
+
+    .node-glow-primary {
+      filter: drop-shadow(0 0 18px rgba(99, 102, 241, 0.55));
+    }
+
+    .node-glow-link {
+      filter: drop-shadow(0 0 10px rgba(56, 189, 248, 0.32));
+    }
+
+    .node-glow-tag {
+      filter: drop-shadow(0 0 10px rgba(52, 211, 153, 0.32));
+    }
+  </style>
+</head>
+<body class="bg-bg-canvas text-text-primary font-body text-body antialiased overflow-hidden select-none">
+<div class="flex h-screen w-screen overflow-hidden bg-bg-canvas">
+<!-- Shared Component: SideNavBar (44px Activity Rail) -->
+<aside aria-label="NoteF Workspace Navigation" class="docked full-height left-0 w-11 bg-bg-panel dark:bg-bg-panel border-r border-border-hairline dark:border-border-hairline flex flex-col items-center justify-between h-screen py-space-sm shrink-0 z-30">
+<div class="flex flex-col items-center w-full gap-space-xs">
+<!-- Brand / Vault Anchor -->
+<div class="flex items-center justify-center w-8 h-8 mb-space-xs rounded-lg bg-bg-elevated border border-border-hairline" title="NoteF — Vault">
+<span class="text-chrome font-chrome font-bold text-text-primary dark:text-text-primary">N</span>
+</div>
+<!-- Navigation Items -->
+<button class="w-full h-9 flex items-center justify-center text-text-secondary dark:text-text-secondary hover:bg-bg-hover dark:hover:bg-bg-hover hover:text-text-primary dark:hover:text-text-primary focus:outline-none focus:ring-1 focus:ring-border-focus transition-none" title="Vault Explorer" type="button">
+<span class="material-symbols-outlined">folder_open</span>
+</button>
+<button class="w-full h-9 flex items-center justify-center text-text-secondary dark:text-text-secondary hover:bg-bg-hover dark:hover:bg-bg-hover hover:text-text-primary dark:hover:text-text-primary focus:outline-none focus:ring-1 focus:ring-border-focus transition-none" title="Search" type="button">
+<span class="material-symbols-outlined">search</span>
+</button>
+<button aria-current="page" class="w-full h-9 flex items-center justify-center text-primary dark:text-primary border-l-2 border-border-focus dark:border-border-focus bg-bg-elevated dark:bg-bg-elevated hover:bg-bg-hover dark:hover:bg-bg-hover hover:text-text-primary dark:hover:text-text-primary focus:outline-none focus:ring-1 focus:ring-border-focus transition-none" title="Knowledge Graph" type="button">
+<span class="material-symbols-outlined" style="font-variation-settings: 'FILL' 1, 'wght' 400, 'GRAD' 0, 'opsz' 20;">hub</span>
+</button>
+<button class="w-full h-9 flex items-center justify-center text-text-secondary dark:text-text-secondary hover:bg-bg-hover dark:hover:bg-bg-hover hover:text-text-primary dark:hover:text-text-primary focus:outline-none focus:ring-1 focus:ring-border-focus transition-none" title="Daily Note" type="button">
+<span class="material-symbols-outlined">today</span>
+</button>
+</div>
+<div class="flex flex-col items-center w-full gap-space-xs">
+<button class="w-full h-9 flex items-center justify-center text-text-secondary dark:text-text-secondary hover:bg-bg-hover dark:hover:bg-bg-hover hover:text-text-primary dark:hover:text-text-primary focus:outline-none focus:ring-1 focus:ring-border-focus transition-none" title="Settings" type="button">
+<span class="material-symbols-outlined">settings</span>
+</button>
+</div>
+</aside>
+<!-- Main Workspace Column -->
+<div class="flex-1 flex flex-col h-screen min-w-0 overflow-hidden bg-bg-canvas">
+<!-- Top Tab Bar (36px) -->
+<header class="h-9 bg-bg-panel border-b border-border-hairline flex items-center justify-between px-space-sm shrink-0">
+<div class="flex items-center h-full gap-space-xs">
+<!-- Active Tab -->
+<div class="h-full flex items-center gap-space-sm px-space-md bg-bg-canvas border-x border-border-hairline border-t-2 border-t-border-focus text-text-primary font-chrome text-chrome">
+<span class="material-symbols-outlined text-primary" style="font-size: 16px;">hub</span>
+<span>Vault Graph (1,842 nodes)</span>
+<button aria-label="Close tab" class="ml-space-xs text-text-muted hover:text-text-primary focus:outline-none" type="button">
+<span class="material-symbols-outlined" style="font-size: 14px;">close</span>
+</button>
+</div>
+</div>
+<!-- Right Controls: Local Depth Toggle Pill -->
+<div class="flex items-center gap-space-sm">
+<button class="flex items-center gap-space-xs px-space-sm py-space-xs rounded-full bg-bg-elevated border border-border-hairline hover:bg-bg-hover text-text-primary font-mono text-mono focus:outline-none focus:ring-1 focus:ring-border-focus" id="local-depth-pill" type="button">
+<span class="w-1.5 h-1.5 rounded-full bg-border-focus"></span>
+<span>Local Depth: <span id="local-depth-value">2</span></span>
+</button>
+</div>
+</header>
+<!-- Main Interactive Graph Canvas -->
+<main class="flex-1 relative overflow-hidden bg-bg-canvas">
+<!-- Subtle Coordinate Grid Backdrop -->
+<div class="absolute inset-0 pointer-events-none opacity-25" style="background-image: radial-gradient(#242A38 1px, transparent 1px); background-size: 28px 28px;"></div>
+<!-- Interactive SVG Network Graph -->
+<svg class="w-full h-full block cursor-grab active:cursor-grabbing" id="knowledge-graph-svg" preserveaspectratio="xMidYMid meet" viewbox="0 0 1200 760">
+<defs>
+<marker id="edge-arrow" markerheight="6" markerwidth="6" orient="auto-start-reverse" refx="20" refy="5" viewbox="0 0 10 10">
+<path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#242A38"></path>
+</marker>
+<marker id="edge-arrow-active" markerheight="6" markerwidth="6" orient="auto-start-reverse" refx="22" refy="5" viewbox="0 0 10 10">
+<path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#6366F1"></path>
+</marker>
+<radialgradient cx="50%" cy="50%" id="primary-node-halo" r="50%">
+<stop offset="0%" stop-color="#6366F1" stop-opacity="0.38"></stop>
+<stop offset="55%" stop-color="#6366F1" stop-opacity="0.10"></stop>
+<stop offset="100%" stop-color="#6366F1" stop-opacity="0"></stop>
+</radialgradient>
+</defs>
+<!-- Directed Edges Layer -->
+<g fill="none" id="graph-edges" stroke="#242A38" stroke-width="1.25">
+<!-- Primary node outgoing/incoming edges -->
+<line class="graph-edge" marker-end="url(#edge-arrow)" x1="480" x2="290" y1="360" y2="230"></line>
+<line class="graph-edge" marker-end="url(#edge-arrow)" x1="480" x2="310" y1="360" y2="495"></line>
+<line class="graph-edge" marker-end="url(#edge-arrow)" x1="480" x2="670" y1="360" y2="215"></line>
+<line class="graph-edge" marker-end="url(#edge-arrow)" x1="480" x2="695" y1="360" y2="470"></line>
+<line class="graph-edge" marker-end="url(#edge-arrow)" x1="480" x2="495" y1="360" y2="165"></line>
+<line class="graph-edge" marker-end="url(#edge-arrow)" x1="480" x2="485" y1="360" y2="575"></line>
+<!-- Secondary note-to-note edges -->
+<line class="graph-edge" marker-end="url(#edge-arrow)" x1="290" x2="495" y1="230" y2="165"></line>
+<line class="graph-edge" marker-end="url(#edge-arrow)" x1="290" x2="310" y1="230" y2="495"></line>
+<line class="graph-edge" marker-end="url(#edge-arrow)" x1="670" x2="695" y1="215" y2="470"></line>
+<line class="graph-edge" marker-end="url(#edge-arrow)" x1="495" x2="670" y1="165" y2="215"></line>
+<line class="graph-edge" marker-end="url(#edge-arrow)" x1="310" x2="485" y1="495" y2="575"></line>
+<line class="graph-edge" marker-end="url(#edge-arrow)" x1="695" x2="485" y1="470" y2="575"></line>
+<!-- Tag cluster edges -->
+<line class="graph-edge tag-edge" marker-end="url(#edge-arrow)" x1="480" x2="180" y1="360" y2="355"></line>
+<line class="graph-edge tag-edge" marker-end="url(#edge-arrow)" x1="290" x2="180" y1="230" y2="355"></line>
+<line class="graph-edge tag-edge" marker-end="url(#edge-arrow)" x1="310" x2="180" y1="495" y2="355"></line>
+<line class="graph-edge tag-edge" marker-end="url(#edge-arrow)" x1="480" x2="775" y1="360" y2="345"></line>
+<line class="graph-edge tag-edge" marker-end="url(#edge-arrow)" x1="670" x2="775" y1="215" y2="345"></line>
+<line class="graph-edge tag-edge" marker-end="url(#edge-arrow)" x1="695" x2="775" y1="470" y2="345"></line>
+<line class="graph-edge tag-edge" marker-end="url(#edge-arrow)" x1="310" x2="215" y1="495" y2="605"></line>
+<line class="graph-edge tag-edge" marker-end="url(#edge-arrow)" x1="485" x2="215" y1="575" y2="605"></line>
+</g>
+<!-- Nodes Layer -->
+<g id="graph-nodes">
+<!-- Primary Selected Node: rust-indexing-engine -->
+<g class="graph-node cursor-pointer" data-excerpt="NoteF's core indexing pipeline is engineered for sub-millisecond incremental updates across thousands of Markdown files..." data-id="rust-indexing-engine" data-meta="6 backlinks · 4 outgoing" data-tags="#rust,#perf" data-title="rust-indexing-engine.md" data-type="primary">
+<circle cx="480" cy="360" fill="url(#primary-node-halo)" r="52"></circle>
+<circle class="node-glow-primary" cx="480" cy="360" fill="#6366F1" r="17" stroke="#c0c1ff" stroke-width="2"></circle>
+<text class="font-mono text-mono font-medium" fill="#E6EAF2" text-anchor="middle" x="480" y="394">rust-indexing-engine</text>
+</g>
+<!-- Connected Wikilink Note Nodes (#38BDF8) -->
+<g class="graph-node cursor-pointer" data-excerpt="Full-text BM25 ranking layer backed by memory-mapped inverted segments and lock-free query execution..." data-id="tantivy-search" data-meta="5 backlinks · 3 outgoing" data-tags="#rust,#perf" data-title="tantivy-search.md" data-type="note">
+<circle class="node-glow-link" cx="290" cy="230" fill="#38BDF8" r="12" stroke="#0B0D12" stroke-width="2"></circle>
+<text class="font-mono text-mono" fill="#94A3B8" text-anchor="middle" x="290" y="256">tantivy-search</text>
+</g>
+<g class="graph-node cursor-pointer" data-excerpt="Streaming CommonMark + YAML frontmatter tokenizer operating directly on UTF-8 byte slices without heap allocations..." data-id="zero-copy-parser" data-meta="4 backlinks · 2 outgoing" data-tags="#rust,#simd" data-title="zero-copy-parser.md" data-type="note">
+<circle class="node-glow-link" cx="310" cy="495" fill="#38BDF8" r="11" stroke="#0B0D12" stroke-width="2"></circle>
+<text class="font-mono text-mono" fill="#94A3B8" text-anchor="middle" x="310" y="520">zero-copy-parser</text>
+</g>
+<g class="graph-node cursor-pointer" data-excerpt="Bump-allocated AST slab arena for ephemeral Markdown parse trees, eliminating per-node destructor overhead..." data-id="arena-allocator" data-meta="3 backlinks · 2 outgoing" data-tags="#rust,#perf" data-title="arena-allocator.md" data-type="note">
+<circle class="node-glow-link" cx="495" cy="165" fill="#38BDF8" r="9.5" stroke="#0B0D12" stroke-width="2"></circle>
+<text class="font-mono text-mono" fill="#94A3B8" text-anchor="middle" x="495" y="189">arena-allocator</text>
+</g>
+<g class="graph-node cursor-pointer" data-excerpt="Barnes-Hut quadtree force-directed solver running on WebGPU compute shaders at 120fps for 10k+ nodes..." data-id="graph-layout" data-meta="4 backlinks · 3 outgoing" data-tags="#perf" data-title="graph-layout.md" data-type="note">
+<circle class="node-glow-link" cx="670" cy="215" fill="#38BDF8" r="11" stroke="#0B0D12" stroke-width="2"></circle>
+<text class="font-mono text-mono" fill="#94A3B8" text-anchor="middle" x="670" y="240">graph-layout</text>
+</g>
+<g class="graph-node cursor-pointer" data-excerpt="Binary message-passing channel between the Rust vault daemon and the desktop renderer with zero JSON serialization..." data-id="ipc-bridge" data-meta="3 backlinks · 2 outgoing" data-tags="#perf" data-title="ipc-bridge.md" data-type="note">
+<circle class="node-glow-link" cx="695" cy="470" fill="#38BDF8" r="9.5" stroke="#0B0D12" stroke-width="2"></circle>
+<text class="font-mono text-mono" fill="#94A3B8" text-anchor="middle" x="695" y="494">ipc-bridge</text>
+</g>
+<g class="graph-node cursor-pointer" data-excerpt="OS-level mmap file watcher and content-addressed delta cache for instant cold-start vault hydration..." data-id="memory-mapped-vault" data-meta="4 backlinks · 3 outgoing" data-tags="#rust,#simd" data-title="memory-mapped-vault.md" data-type="note">
+<circle class="node-glow-link" cx="485" cy="575" fill="#38BDF8" r="10.5" stroke="#0B0D12" stroke-width="2"></circle>
+<text class="font-mono text-mono" fill="#94A3B8" text-anchor="middle" x="485" y="600">memory-mapped-vault</text>
+</g>
+<!-- Tag Cluster Nodes (#34D399) -->
+<g class="graph-node tag-node cursor-pointer" data-excerpt="Tag cluster aggregating 142 systems-programming and Rust core engine notes across the vault." data-id="#rust" data-meta="142 tagged notes" data-tags="#rust" data-title="#rust" data-type="tag">
+<circle class="node-glow-tag" cx="180" cy="355" fill="#34D399" r="8.5" stroke="#0B0D12" stroke-width="2"></circle>
+<text class="font-mono text-mono" fill="#34D399" text-anchor="middle" x="180" y="378">#rust</text>
+</g>
+<g class="graph-node tag-node cursor-pointer" data-excerpt="Tag cluster tracking latency budgets, flamegraph benchmarks, and zero-allocation hot paths." data-id="#perf" data-meta="89 tagged notes" data-tags="#perf" data-title="#perf" data-type="tag">
+<circle class="node-glow-tag" cx="775" cy="345" fill="#34D399" r="8.5" stroke="#0B0D12" stroke-width="2"></circle>
+<text class="font-mono text-mono" fill="#34D399" text-anchor="middle" x="775" y="368">#perf</text>
+</g>
+<g class="graph-node tag-node cursor-pointer" data-excerpt="Tag cluster for vectorized UTF-8 scanning, AVX2 byte-matching, and SIMD-accelerated indexing." data-id="#simd" data-meta="34 tagged notes" data-tags="#simd" data-title="#simd" data-type="tag">
+<circle class="node-glow-tag" cx="215" cy="605" fill="#34D399" r="7.5" stroke="#0B0D12" stroke-width="2"></circle>
+<text class="font-mono text-mono" fill="#34D399" text-anchor="middle" x="215" y="627">#simd</text>
+</g>
+</g>
+</svg>
+<!-- Floating Hover Preview Card (near selected 'rust-indexing-engine' node) -->
+<section aria-label="Selected Note Preview" class="absolute left-[43%] top-[53%] w-[310px] bg-bg-elevated border border-border-hairline border-t-2 border-t-border-focus rounded-xl p-space-md z-20" id="node-preview-card">
+<div class="flex items-center justify-between gap-space-sm mb-space-xs">
+<div class="flex items-center gap-space-xs min-w-0">
+<span class="material-symbols-outlined text-primary" style="font-size: 16px;">description</span>
+<h2 class="font-mono text-mono font-semibold text-text-primary truncate" id="preview-title">rust-indexing-engine.md</h2>
+</div>
+<span class="material-symbols-outlined text-text-muted hover:text-text-primary cursor-pointer" style="font-size: 15px;" title="Open note">open_in_new</span>
+</div>
+<div class="flex items-center gap-space-xs mb-space-sm" id="preview-tags">
+<span class="px-space-sm py-0.5 rounded-full bg-bg-panel border border-border-hairline text-accent-tag font-mono text-mono">#rust</span>
+<span class="px-space-sm py-0.5 rounded-full bg-bg-panel border border-border-hairline text-accent-tag font-mono text-mono">#perf</span>
+</div>
+<p class="text-chrome font-chrome text-text-secondary leading-relaxed mb-space-sm" id="preview-excerpt">
+            NoteF's core indexing pipeline is engineered for sub-millisecond incremental updates across thousands of Markdown files...
+          </p>
+<div class="pt-space-xs border-t border-border-hairline flex items-center justify-between font-mono text-mono text-text-muted">
+<span id="preview-meta">6 backlinks · 4 outgoing</span>
+<span class="text-accent-link">Click to focus</span>
+</div>
+</section>
+<!-- Top-Right Compact Floating Graph Controls Drawer (260px) -->
+<aside aria-label="Graph Controls" class="absolute top-space-md right-space-md w-[260px] bg-bg-panel border border-border-hairline rounded-xl p-space-md z-20 flex flex-col gap-space-md">
+<div class="flex items-center justify-between pb-space-xs border-b border-border-hairline">
+<span class="font-chrome text-chrome font-semibold text-text-primary">Graph Controls</span>
+<span class="material-symbols-outlined text-text-secondary" style="font-size: 16px;">tune</span>
+</div>
+<!-- Search Filter Input -->
+<div class="relative">
+<span class="material-symbols-outlined absolute left-space-sm top-1/2 -translate-y-1/2 text-text-muted" style="font-size: 15px;">search</span>
+<input class="w-full h-7 pl-7 pr-space-sm bg-bg-canvas border border-border-hairline rounded-lg font-mono text-mono text-text-primary placeholder:text-text-muted focus:outline-none focus:border-border-focus focus:ring-1 focus:ring-border-focus" id="graph-filter-input" placeholder="Filter nodes..." type="text"/>
+</div>
+<!-- Toggle Switches -->
+<div class="flex flex-col gap-space-sm">
+<label class="flex items-center justify-between cursor-pointer">
+<span class="font-chrome text-chrome text-text-secondary">Show Orphans</span>
+<input class="sr-only peer" id="toggle-orphans" type="checkbox"/>
+<span class="w-7 h-4 bg-bg-canvas border border-border-hairline rounded-full relative peer-checked:bg-border-focus transition-none after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:w-2.5 after:h-2.5 after:rounded-full after:bg-text-secondary peer-checked:after:translate-x-3 peer-checked:after:bg-text-primary"></span>
+</label>
+<label class="flex items-center justify-between cursor-pointer">
+<span class="font-chrome text-chrome text-text-secondary">Show Tags</span>
+<input checked="" class="sr-only peer" id="toggle-tags" type="checkbox"/>
+<span class="w-7 h-4 bg-bg-canvas border border-border-hairline rounded-full relative peer-checked:bg-border-focus transition-none after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:w-2.5 after:h-2.5 after:rounded-full after:bg-text-secondary peer-checked:after:translate-x-3 peer-checked:after:bg-text-primary"></span>
+</label>
+<label class="flex items-center justify-between cursor-pointer">
+<span class="font-chrome text-chrome text-text-secondary">Directed Arrows</span>
+<input checked="" class="sr-only peer" id="toggle-arrows" type="checkbox"/>
+<span class="w-7 h-4 bg-bg-canvas border border-border-hairline rounded-full relative peer-checked:bg-border-focus transition-none after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:w-2.5 after:h-2.5 after:rounded-full after:bg-text-secondary peer-checked:after:translate-x-3 peer-checked:after:bg-text-primary"></span>
+</label>
+</div>
+<!-- Compact Sliders -->
+<div class="flex flex-col gap-space-sm pt-space-xs border-t border-border-hairline">
+<div class="flex flex-col gap-1">
+<div class="flex items-center justify-between">
+<span class="font-chrome text-chrome text-text-secondary">Link Distance</span>
+<span class="font-mono text-mono text-text-primary" id="val-link-distance">140</span>
+</div>
+<input class="notef-slider w-full" id="slider-link-distance" max="260" min="60" type="range" value="140"/>
+</div>
+<div class="flex flex-col gap-1">
+<div class="flex items-center justify-between">
+<span class="font-chrome text-chrome text-text-secondary">Repel Force</span>
+<span class="font-mono text-mono text-text-primary" id="val-repel-force">320</span>
+</div>
+<input class="notef-slider w-full" id="slider-repel-force" max="600" min="100" type="range" value="320"/>
+</div>
+<div class="flex flex-col gap-1">
+<div class="flex items-center justify-between">
+<span class="font-chrome text-chrome text-text-secondary">Depth</span>
+<span class="font-mono text-mono text-text-primary" id="val-depth">2</span>
+</div>
+<input class="notef-slider w-full" id="slider-depth" max="5" min="1" type="range" value="2"/>
+</div>
+</div>
+</aside>
+</main>
+<!-- Bottom 24px Status Bar -->
+<footer class="h-6 bg-bg-panel border-t border-border-hairline px-space-md flex items-center justify-between shrink-0">
+<div class="font-mono text-mono text-text-secondary">
+          GPU Graph · 120fps · 1,842 nodes · 4,910 edges
+        </div>
+<div class="font-mono text-mono text-text-muted">
+          WebGPU Compute · Active
+        </div>
+</footer>
+</div>
+</div>
+<script>
+    (function () {
+      const filterInput = document.getElementById('graph-filter-input');
+      const toggleTags = document.getElementById('toggle-tags');
+      const toggleArrows = document.getElementById('toggle-arrows');
+      const sliderDistance = document.getElementById('slider-link-distance');
+      const sliderRepel = document.getElementById('slider-repel-force');
+      const sliderDepth = document.getElementById('slider-depth');
+
+      const valDistance = document.getElementById('val-link-distance');
+      const valRepel = document.getElementById('val-repel-force');
+      const valDepth = document.getElementById('val-depth');
+      const localDepthValue = document.getElementById('local-depth-value');
+
+      const previewTitle = document.getElementById('preview-title');
+      const previewTags = document.getElementById('preview-tags');
+      const previewExcerpt = document.getElementById('preview-excerpt');
+      const previewMeta = document.getElementById('preview-meta');
+
+      const nodes = document.querySelectorAll('.graph-node');
+      const tagNodes = document.querySelectorAll('.tag-node');
+      const tagEdges = document.querySelectorAll('.tag-edge');
+      const allEdges = document.querySelectorAll('.graph-edge');
+
+      filterInput.addEventListener('input', (e) => {
+        const q = e.target.value.trim().toLowerCase();
+        nodes.forEach((node) => {
+          const id = (node.dataset.id || '').toLowerCase();
+          node.style.opacity = !q || id.includes(q) ? '1' : '0.18';
+        });
+      });
+
+      toggleTags.addEventListener('change', (e) => {
+        const display = e.target.checked ? '' : 'none';
+        tagNodes.forEach((n) => (n.style.display = display));
+        tagEdges.forEach((edge) => (edge.style.display = display));
+      });
+
+      toggleArrows.addEventListener('change', (e) => {
+        const marker = e.target.checked ? 'url(#edge-arrow)' : 'none';
+        allEdges.forEach((edge) => edge.setAttribute('marker-end', marker));
+      });
+
+      sliderDistance.addEventListener('input', (e) => {
+        valDistance.textContent = e.target.value;
+      });
+
+      sliderRepel.addEventListener('input', (e) => {
+        valRepel.textContent = e.target.value;
+      });
+
+      sliderDepth.addEventListener('input', (e) => {
+        valDepth.textContent = e.target.value;
+        localDepthValue.textContent = e.target.value;
+      });
+
+      nodes.forEach((node) => {
+        node.addEventListener('click', () => {
+          previewTitle.textContent = node.dataset.title || '';
+          previewExcerpt.textContent = node.dataset.excerpt || '';
+          previewMeta.textContent = node.dataset.meta || '';
+          const tags = (node.dataset.tags || '').split(',').filter(Boolean);
+          previewTags.innerHTML = tags
+            .map(
+              (tag) =>
+                `<span class="px-space-sm py-0.5 rounded-full bg-bg-panel border border-border-hairline text-accent-tag font-mono text-mono">${tag}</span>`
+            )
+            .join('');
+        });
+      });
+    })();
+  </script>
+</body></html>

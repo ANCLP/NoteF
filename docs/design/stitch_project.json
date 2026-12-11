@@ -1,0 +1,151 @@
+{
+  "projectId": "16698934125825550450",
+  "projectName": "projects/16698934125825550450",
+  "title": "NoteF - High-Speed Rust Knowledge Workspace",
+  "designSystemId": "assets/740ffd3a129248098fd9a3384acbc834",
+  "designTheme": {
+    "colorMode": "DARK",
+    "font": "INTER",
+    "roundness": "ROUND_FOUR",
+    "customColor": "#6366f1",
+    "headlineFont": "INTER",
+    "bodyFont": "INTER",
+    "labelFont": "JETBRAINS_MONO",
+    "namedColors": {
+      "background": "#13131b",
+      "surface_container": "#1f1f27",
+      "text-primary": "#E6EAF2",
+      "on_primary_fixed_variant": "#2f2ebe",
+      "inverse_on_surface": "#303038",
+      "secondary_fixed": "#c4e7ff",
+      "on_surface": "#e4e1ed",
+      "secondary": "#7bd0ff",
+      "border-hairline": "#242A38",
+      "tertiary_fixed_dim": "#ffb783",
+      "surface_container_highest": "#34343d",
+      "on_primary_fixed": "#07006c",
+      "on_secondary_container": "#00374d",
+      "outline": "#908fa0",
+      "accent-error": "#F87171",
+      "surface_dim": "#13131b",
+      "bg-elevated": "#181C26",
+      "error": "#ffb4ab",
+      "surface_bright": "#393841",
+      "on_error_container": "#ffdad6",
+      "on_surface_variant": "#c7c4d7",
+      "surface_container_lowest": "#0d0d15",
+      "bg-panel": "#11141B",
+      "tertiary_container": "#d97721",
+      "outline_variant": "#464554",
+      "primary_fixed": "#e1e0ff",
+      "on_tertiary_fixed_variant": "#703700",
+      "secondary_fixed_dim": "#7bd0ff",
+      "secondary_container": "#00a6e0",
+      "surface_container_high": "#292932",
+      "accent-warn": "#F59E0B",
+      "on_error": "#690005",
+      "on_background": "#e4e1ed",
+      "on_tertiary": "#4f2500",
+      "primary": "#c0c1ff",
+      "text-secondary": "#94A3B8",
+      "bg-hover": "#1F2533",
+      "on_secondary_fixed_variant": "#004c69",
+      "on_primary": "#1000a9",
+      "surface_container_low": "#1b1b23",
+      "primary_fixed_dim": "#c0c1ff",
+      "primary_container": "#8083ff",
+      "text-muted": "#64748B",
+      "on_secondary": "#00354a",
+      "error_container": "#93000a",
+      "on_secondary_fixed": "#001e2c",
+      "surface_variant": "#34343d",
+      "tertiary": "#ffb783",
+      "accent-tag": "#34D399",
+      "inverse_surface": "#e4e1ed",
+      "on_primary_container": "#0d0096",
+      "accent-link": "#38BDF8",
+      "on_tertiary_container": "#452000",
+      "inverse_primary": "#494bd6",
+      "surface_tint": "#c0c1ff",
+      "on_tertiary_fixed": "#301400",
+      "bg-canvas": "#0B0D12",
+      "tertiary_fixed": "#ffdcc5",
+      "surface": "#13131b",
+      "border-focus": "#6366F1"
+    },
+    "designMd": "---\nname: NoteF\ncolors:\n  surface: '#13131b'\n  surface-dim: '#13131b'\n  surface-bright: '#393841'\n  surface-container-lowest: '#0d0d15'\n  surface-container-low: '#1b1b23'\n  surface-container: '#1f1f27'\n  surface-container-high: '#292932'\n  surface-container-highest: '#34343d'\n  on-surface: '#e4e1ed'\n  on-surface-variant: '#c7c4d7'\n  inverse-surface: '#e4e1ed'\n  inverse-on-surface: '#303038'\n  outline: '#908fa0'\n  outline-variant: '#464554'\n  surface-tint: '#c0c1ff'\n  primary: '#c0c1ff'\n  on-primary: '#1000a9'\n  primary-container: '#8083ff'\n  on-primary-container: '#0d0096'\n  inverse-primary: '#494bd6'\n  secondary: '#7bd0ff'\n  on-secondary: '#00354a'\n  secondary-container: '#00a6e0'\n  on-secondary-container: '#00374d'\n  tertiary: '#ffb783'\n  on-tertiary: '#4f2500'\n  tertiary-container: '#d97721'\n  on-tertiary-container: '#452000'\n  error: '#ffb4ab'\n  on-error: '#690005'\n  error-container: '#93000a'\n  on-error-container: '#ffdad6'\n  primary-fixed: '#e1e0ff'\n  primary-fixed-dim: '#c0c1ff'\n  on-primary-fixed: '#07006c'\n  on-primary-fixed-variant: '#2f2ebe'\n  secondary-fixed: '#c4e7ff'\n  secondary-fixed-dim: '#7bd0ff'\n  on-secondary-fixed: '#001e2c'\n  on-secondary-fixed-variant: '#004c69'\n  tertiary-fixed: '#ffdcc5'\n  tertiary-fixed-dim: '#ffb783'\n  on-tertiary-fixed: '#301400'\n  on-tertiary-fixed-variant: '#703700'\n  background: '#13131b'\n  on-background: '#e4e1ed'\n  surface-variant: '#34343d'\n  bg-canvas: '#0B0D12'\n  bg-panel: '#11141B'\n  bg-elevated: '#181C26'\n  bg-hover: '#1F2533'\n  border-hairline: '#242A38'\n  border-focus: '#6366F1'\n  text-primary: '#E6EAF2'\n  text-secondary: '#94A3B8'\n  text-muted: '#64748B'\n  accent-link: '#38BDF8'\n  accent-tag: '#34D399'\n  accent-warn: '#F59E0B'\n  accent-error: '#F87171'\ntypography:\n  headline-lg:\n    fontFamily: Inter\n    fontSize: 28px\n    fontWeight: '700'\n    lineHeight: '1.2'\n    letterSpacing: -0.025em\n  headline-md:\n    fontFamily: Inter\n    fontSize: 20px\n    fontWeight: '600'\n    lineHeight: '1.3'\n    letterSpacing: -0.015em\n  body:\n    fontFamily: Inter\n    fontSize: 15px\n    fontWeight: '400'\n    lineHeight: '1.65'\n  chrome:\n    fontFamily: Inter\n    fontSize: 13px\n    fontWeight: '500'\n    lineHeight: '1.4'\n  mono:\n    fontFamily: JetBrains Mono\n    fontSize: 12px\n    fontWeight: '400'\n    lineHeight: '1.4'\nrounded:\n  sm: 0.125rem\n  DEFAULT: 0.25rem\n  md: 0.375rem\n  lg: 0.5rem\n  xl: 0.75rem\n  full: 9999px\nspacing:\n  gutter: 1rem\n  margin: 1.5rem\n  space-xs: 0.25rem\n  space-sm: 0.5rem\n  space-md: 0.75rem\n  space-lg: 1rem\n  space-xl: 1.5rem\n---\n\n# NoteF Design System (`DESIGN.md`)\n\n## 1. Brand & Aesthetic Philosophy\n**NoteF** is an ultra-fast, local-first, pure-Rust desktop knowledge workspace and Markdown vault.\nThe visual language is **Precision Obsidian IDE**: crisp, dark-first, zero-bloat, keyboard-centric, and engineered to feel instantaneous (sub-millisecond search & zero layout jank).\n\n- **Tone**: Focused, architectural, high-legibility, tactile hairline separation (no mushy drop shadows or decorative glass blur).\n- **Density**: Compact, information-rich sidebars paired with generous breathing room inside the active Markdown canvas.\n- **Speed Cues**: Live micro-telemetry in the status bar (`0.4ms index`, `UTF-8`, `LF`, word/link counts), crisp 1px focus outlines, monospace paths and tags.\n\n## 2. Color Palette (Dark Mode Primary)\n| Token | Hex | Usage |\n| :--- | :--- | :--- |\n| `bg.canvas` | `#0B0D12` | Main editor canvas & graph background |\n| `bg.panel` | `#11141B` | Left vault explorer & right backlinks/outline panels |\n| `bg.elevated` | `#181C26` | Command palette, hover cards, active tab pill, menus |\n| `bg.hover` | `#1F2533` | Tree row hover, toolbar icon hover |\n| `border.hairline` | `#242A38` | 1px pane dividers, card borders, input outlines |\n| `border.focus` | `#6366F1` | Active pane/input focus ring |\n| `text.primary` | `#E6EAF2` | Primary prose, headings, active file names |\n| `text.secondary` | `#94A3B8` | Folder names, secondary metadata, outline items |\n| `text.muted` | `#64748B` | Line numbers, timestamps, subtle shortcut hints |\n| `accent.primary` | `#6366F1` | Primary CTA, active tab indicator, selected graph node |\n| `accent.link` | `#38BDF8` | `[[Wikilink]]` highlights, clickable backlinks |\n| `accent.tag` | `#34D399` | `#tag` pills and indexed status dot |\n| `accent.warn` | `#F59E0B` | Unresolved `[[broken-link]]` or unsaved indicator |\n| `accent.error` | `#F87171` | Validation errors, destructive actions |\n\n## 3. Typography\n- **UI & Prose Font**: `Inter` (fallback: `Segoe UI`, `system-ui`, `sans-serif`)\n  - Note H1: `28px` / `700` / `-0.025em` tracking\n  - Note H2: `20px` / `600` / `-0.015em` tracking\n  - Note Body: `15px` / `400` / `1.65` line-height (max readable measure `72ch`)\n  - Sidebar / Chrome: `13px` / `500` / `1.4` line-height\n- **Monospace / Code / Metadata Font**: `JetBrains Mono` (fallback: `Cascadia Code`, `monospace`)\n  - Inline code, YAML frontmatter keys, `[[wikilinks]]`, `#tags`, keyboard shortcut badges (`Ctrl+K`), status bar metrics: `12px` / `400\u2013500`\n\n## 4. Layout & Spacing Tokens\n- **Grid unit**: `4px` base (`xs=4px`, `sm=8px`, `md=12px`, `lg=16px`, `xl=24px`)\n- **Corner Radius**:\n  - Buttons, tree rows, badges: `4px` (`ROUND_FOUR`)\n  - Command palette modal, preview cards: `8px` (`ROUND_EIGHT`)\n  - Tag pills: `9999px`\n- **Desktop Workspace Proportions**:\n  - Left Activity/Icon Rail: `44px`\n  - Left Vault Explorer Sidebar: `240px\u2013280px` collapsible\n  - Center Editor Pane: Flexible (`min-width: 480px`) with `36px` tab strip + `24px` bottom status bar\n  - Right Backlinks & Outline Panel: `260px\u2013300px` collapsible\n\n## 5. Component Specifications\n- **Vault File Tree**: Compact `26px` row height, subtle folder chevron, mono file count badge, active note highlighted with `#181C26` fill + `2px` `#6366F1` left accent bar.\n- **Markdown Editor**: Live hybrid markdown styling (`#` heading markers dimmed in `text.muted`, `[[wikilinks]]` rendered as `#38BDF8` underlined chips, YAML frontmatter rendered in a clean collapsible `#11141B` property strip).\n- **Command Palette (`Ctrl+K`)**: Centered `640px` modal, `#181C26` surface, `1px solid #242A38` + `#6366F1` top focus border, fuzzy-highlighted match characters, right-aligned shortcut keys (`Enter`, `Ctrl+Enter` new pane, `Esc`).\n- **Knowledge Graph View**: Pure dark `#0B0D12` canvas, thin `#242A38` directed edges, `#38BDF8`/`#6366F1` glowing node circles sized by backlink degree, floating compact filter drawer on top-right.",
+    "colorVariant": "FIDELITY",
+    "overridePrimaryColor": "#6366f1",
+    "overrideSecondaryColor": "#38bdf8",
+    "spacingScale": 2,
+    "typography": {
+      "headline-lg": {
+        "fontFamily": "Inter",
+        "fontSize": "28px",
+        "fontWeight": "700",
+        "lineHeight": "1.2",
+        "letterSpacing": "-0.025em"
+      },
+      "body": {
+        "fontFamily": "Inter",
+        "fontSize": "15px",
+        "fontWeight": "400",
+        "lineHeight": "1.65"
+      },
+      "mono": {
+        "fontFamily": "JetBrains Mono",
+        "fontSize": "12px",
+        "fontWeight": "400",
+        "lineHeight": "1.4"
+      },
+      "chrome": {
+        "fontFamily": "Inter",
+        "fontSize": "13px",
+        "fontWeight": "500",
+        "lineHeight": "1.4"
+      },
+      "headline-md": {
+        "fontFamily": "Inter",
+        "fontSize": "20px",
+        "fontWeight": "600",
+        "lineHeight": "1.3",
+        "letterSpacing": "-0.015em"
+      }
+    },
+    "spacing": {
+      "space-xl": "1.5rem",
+      "space-xs": "0.25rem",
+      "margin": "1.5rem",
+      "gutter": "1rem",
+      "space-md": "0.75rem",
+      "space-sm": "0.5rem",
+      "space-lg": "1rem"
+    },
+    "headlineFontFamily": "Inter",
+    "bodyFontFamily": "Inter",
+    "labelFontFamily": "JetBrains Mono"
+  },
+  "screens": [
+    {
+      "id": "13a51404113d4896ad75a91e0c126e58",
+      "title": "NoteF - Main Desktop Workspace",
+      "slug": "main-workspace",
+      "width": 2560,
+      "height": 2048
+    },
+    {
+      "id": "a5c163485a8748948eefa914232b022e",
+      "title": "NoteF - Quick Switcher & Search Modal (Ctrl+K)",
+      "slug": "quick-switcher",
+      "width": 2560,
+      "height": 2048
+    },
+    {
+      "id": "f0eb5c05f1af4eabbac7b633aa4d853d",
+      "title": "NoteF - Interactive Knowledge Graph View",
+      "slug": "knowledge-graph",
+      "width": 2560,
+      "height": 2048
+    }
+  ]
+}

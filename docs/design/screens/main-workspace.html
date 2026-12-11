@@ -1,0 +1,496 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>NoteF — rust-indexing-engine.md</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "tertiary-fixed-dim": "#ffb783",
+            "surface-dim": "#13131b",
+            "error-container": "#93000a",
+            "on-primary-container": "#0d0096",
+            "secondary-fixed": "#c4e7ff",
+            "surface-tint": "#c0c1ff",
+            "on-surface": "#e4e1ed",
+            "surface-container-highest": "#34343d",
+            "outline-variant": "#464554",
+            "inverse-on-surface": "#303038",
+            "primary-fixed": "#e1e0ff",
+            "on-tertiary-fixed-variant": "#703700",
+            "on-tertiary": "#4f2500",
+            "on-error-container": "#ffdad6",
+            "tertiary-container": "#d97721",
+            "primary": "#c0c1ff",
+            "surface-container": "#1f1f27",
+            "bg-panel": "#11141B",
+            "primary-container": "#8083ff",
+            "text-primary": "#E6EAF2",
+            "background": "#13131b",
+            "border-hairline": "#242A38",
+            "tertiary-fixed": "#ffdcc5",
+            "bg-elevated": "#181C26",
+            "surface-container-high": "#292932",
+            "border-focus": "#6366F1",
+            "surface-container-low": "#1b1b23",
+            "on-secondary-fixed-variant": "#004c69",
+            "on-tertiary-container": "#452000",
+            "on-primary-fixed": "#07006c",
+            "on-background": "#e4e1ed",
+            "on-primary-fixed-variant": "#2f2ebe",
+            "accent-link": "#38BDF8",
+            "secondary-container": "#00a6e0",
+            "accent-error": "#F87171",
+            "on-secondary-container": "#00374d",
+            "surface": "#13131b",
+            "inverse-surface": "#e4e1ed",
+            "surface-bright": "#393841",
+            "text-muted": "#64748B",
+            "surface-container-lowest": "#0d0d15",
+            "on-primary": "#1000a9",
+            "inverse-primary": "#494bd6",
+            "text-secondary": "#94A3B8",
+            "primary-fixed-dim": "#c0c1ff",
+            "outline": "#908fa0",
+            "accent-warn": "#F59E0B",
+            "on-error": "#690005",
+            "on-surface-variant": "#c7c4d7",
+            "secondary": "#7bd0ff",
+            "accent-tag": "#34D399",
+            "secondary-fixed-dim": "#7bd0ff",
+            "bg-hover": "#1F2533",
+            "error": "#ffb4ab",
+            "on-tertiary-fixed": "#301400",
+            "on-secondary": "#00354a",
+            "surface-variant": "#34343d",
+            "on-secondary-fixed": "#001e2c",
+            "tertiary": "#ffb783",
+            "bg-canvas": "#0B0D12"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-md": "0.75rem",
+            "space-sm": "0.5rem",
+            "gutter": "1rem",
+            "space-lg": "1rem",
+            "margin": "1.5rem",
+            "space-xl": "1.5rem",
+            "space-xs": "0.25rem"
+          },
+          "fontFamily": {
+            "chrome": ["Inter"],
+            "headline-lg": ["Inter"],
+            "body": ["Inter"],
+            "mono": ["JetBrains Mono"],
+            "headline-md": ["Inter"]
+          },
+          "fontSize": {
+            "chrome": ["13px", { "lineHeight": "1.4", "fontWeight": "500" }],
+            "headline-lg": ["28px", { "lineHeight": "1.2", "letterSpacing": "-0.025em", "fontWeight": "700" }],
+            "body": ["15px", { "lineHeight": "1.65", "fontWeight": "400" }],
+            "mono": ["12px", { "lineHeight": "1.4", "fontWeight": "400" }],
+            "headline-md": ["20px", { "lineHeight": "1.3", "letterSpacing": "-0.015em", "fontWeight": "600" }]
+          }
+        },
+      },
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      font-size: 18px;
+      line-height: 1;
+      user-select: none;
+    }
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #242A38;
+      border-radius: 3px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: #34343d;
+    }
+  </style>
+</head>
+<body class="bg-bg-canvas text-text-primary font-body text-body antialiased selection:bg-border-focus/30 selection:text-text-primary overflow-hidden h-screen flex flex-col">
+<div class="flex flex-1 min-h-0 overflow-hidden">
+<nav aria-label="Primary Navigation" class="bg-bg-panel dark:bg-bg-panel docked full-height left-0 w-11 shrink-0 border-r border-border-hairline dark:border-border-hairline flex flex-col items-center justify-between py-space-sm select-none">
+<div class="flex flex-col items-center w-full gap-space-xs">
+<div class="w-8 h-8 rounded flex items-center justify-center mb-space-xs" title="NoteF Vault">
+<span class="text-chrome font-chrome font-bold text-text-primary dark:text-text-primary tracking-tight">NF</span>
+</div>
+<button class="w-full h-9 flex items-center justify-center text-primary dark:text-primary border-l-2 border-border-focus dark:border-border-focus bg-bg-elevated dark:bg-bg-elevated hover:bg-bg-hover dark:hover:bg-bg-hover hover:text-text-primary dark:hover:text-text-primary focus:outline-none focus:ring-1 focus:ring-border-focus transition-none" data-nav="Vault Explorer" title="Vault Explorer" type="button">
+<span class="material-symbols-outlined" data-icon="folder_open">folder_open</span>
+</button>
+<button class="w-full h-9 flex items-center justify-center text-text-secondary dark:text-text-secondary hover:bg-bg-hover dark:hover:bg-bg-hover hover:text-text-primary dark:hover:text-text-primary focus:outline-none focus:ring-1 focus:ring-border-focus transition-none" data-nav="Search" id="btn-command-palette" title="Search (Ctrl+K)" type="button">
+<span class="material-symbols-outlined" data-icon="search">search</span>
+</button>
+<button class="w-full h-9 flex items-center justify-center text-text-secondary dark:text-text-secondary hover:bg-bg-hover dark:hover:bg-bg-hover hover:text-text-primary dark:hover:text-text-primary focus:outline-none focus:ring-1 focus:ring-border-focus transition-none" data-nav="Knowledge Graph" title="Knowledge Graph" type="button">
+<span class="material-symbols-outlined" data-icon="hub">hub</span>
+</button>
+<button class="w-full h-9 flex items-center justify-center text-text-secondary dark:text-text-secondary hover:bg-bg-hover dark:hover:bg-bg-hover hover:text-text-primary dark:hover:text-text-primary focus:outline-none focus:ring-1 focus:ring-border-focus transition-none" data-nav="Daily Note" title="Daily Note" type="button">
+<span class="material-symbols-outlined" data-icon="today">today</span>
+</button>
+</div>
+<div class="flex flex-col items-center w-full">
+<button class="w-full h-9 flex items-center justify-center text-text-secondary dark:text-text-secondary hover:bg-bg-hover dark:hover:bg-bg-hover hover:text-text-primary dark:hover:text-text-primary focus:outline-none focus:ring-1 focus:ring-border-focus transition-none" data-nav="Settings" title="Settings" type="button">
+<span class="material-symbols-outlined" data-icon="settings">settings</span>
+</button>
+</div>
+</nav>
+<aside class="w-64 shrink-0 bg-bg-panel border-r border-border-hairline flex flex-col min-h-0 select-none" id="vault-sidebar">
+<div class="h-9 px-space-md flex items-center justify-between border-b border-border-hairline shrink-0">
+<div class="flex items-center gap-space-sm min-w-0">
+<span class="font-chrome text-chrome font-semibold text-text-primary truncate">NoteF-Vault</span>
+<span class="font-mono text-mono text-text-muted">1,842</span>
+</div>
+<div class="flex items-center gap-space-xs">
+<button class="p-1 rounded text-text-secondary hover:bg-bg-hover hover:text-text-primary focus:outline-none focus:ring-1 focus:ring-border-focus" title="New Note" type="button">
+<span class="material-symbols-outlined" style="font-size: 16px;">note_add</span>
+</button>
+<button class="p-1 rounded text-text-secondary hover:bg-bg-hover hover:text-text-primary focus:outline-none focus:ring-1 focus:ring-border-focus" title="Collapse All" type="button">
+<span class="material-symbols-outlined" style="font-size: 16px;">unfold_less</span>
+</button>
+</div>
+</div>
+<div class="p-space-sm border-b border-border-hairline shrink-0">
+<div class="relative flex items-center">
+<span class="material-symbols-outlined absolute left-2 text-text-muted pointer-events-none" style="font-size: 15px;">filter_list</span>
+<input class="w-full bg-bg-canvas border border-border-hairline rounded pl-7 pr-2 py-1 font-chrome text-chrome text-text-primary placeholder:text-text-muted focus:outline-none focus:border-border-focus focus:ring-0" id="vault-filter" placeholder="Filter files..." type="text"/>
+</div>
+</div>
+<div class="flex-1 overflow-y-auto py-space-xs font-chrome text-chrome">
+<div class="folder-group">
+<button class="folder-toggle w-full h-7 px-space-sm flex items-center justify-between text-text-secondary hover:bg-bg-hover hover:text-text-primary focus:outline-none" type="button">
+<span class="flex items-center gap-1.5 truncate">
+<span class="material-symbols-outlined chevron-icon text-text-muted" style="font-size: 16px;">expand_more</span>
+<span class="material-symbols-outlined text-text-muted" style="font-size: 15px;">folder</span>
+<span class="truncate">Architecture</span>
+</span>
+<span class="font-mono text-mono text-text-muted">4</span>
+</button>
+<div class="folder-children">
+<button class="w-full h-7 pl-7 pr-space-sm flex items-center gap-1.5 text-text-secondary hover:bg-bg-hover hover:text-text-primary truncate" type="button">
+<span class="material-symbols-outlined text-text-muted" style="font-size: 14px;">description</span>
+<span class="truncate">graph-layout.md</span>
+</button>
+<button class="w-full h-7 pl-7 pr-space-sm flex items-center gap-1.5 text-text-secondary hover:bg-bg-hover hover:text-text-primary truncate" type="button">
+<span class="material-symbols-outlined text-text-muted" style="font-size: 14px;">description</span>
+<span class="truncate">ipc-bridge.md</span>
+</button>
+</div>
+</div>
+<div class="folder-group">
+<button class="folder-toggle w-full h-7 px-space-sm flex items-center justify-between text-text-primary hover:bg-bg-hover focus:outline-none" type="button">
+<span class="flex items-center gap-1.5 truncate">
+<span class="material-symbols-outlined chevron-icon text-text-muted" style="font-size: 16px;">expand_more</span>
+<span class="material-symbols-outlined text-primary" style="font-size: 15px;">folder_open</span>
+<span class="truncate">Rust-Core</span>
+</span>
+<span class="font-mono text-mono text-text-muted">6</span>
+</button>
+<div class="folder-children">
+<button class="w-full h-7 pl-7 pr-space-sm flex items-center gap-1.5 bg-bg-elevated border-l-2 border-border-focus text-text-primary truncate" type="button">
+<span class="material-symbols-outlined text-primary" style="font-size: 14px;">description</span>
+<span class="truncate">rust-indexing-engine.md</span>
+</button>
+<button class="w-full h-7 pl-7 pr-space-sm flex items-center gap-1.5 text-text-secondary hover:bg-bg-hover hover:text-text-primary truncate" type="button">
+<span class="material-symbols-outlined text-text-muted" style="font-size: 14px;">description</span>
+<span class="truncate">tantivy-search.md</span>
+</button>
+<button class="w-full h-7 pl-7 pr-space-sm flex items-center gap-1.5 text-text-secondary hover:bg-bg-hover hover:text-text-primary truncate" type="button">
+<span class="material-symbols-outlined text-text-muted" style="font-size: 14px;">description</span>
+<span class="truncate">zero-copy-parser.md</span>
+</button>
+<button class="w-full h-7 pl-7 pr-space-sm flex items-center gap-1.5 text-text-secondary hover:bg-bg-hover hover:text-text-primary truncate" type="button">
+<span class="material-symbols-outlined text-text-muted" style="font-size: 14px;">description</span>
+<span class="truncate">arena-allocator.md</span>
+</button>
+</div>
+</div>
+<div class="folder-group">
+<button class="folder-toggle w-full h-7 px-space-sm flex items-center justify-between text-text-secondary hover:bg-bg-hover hover:text-text-primary focus:outline-none" type="button">
+<span class="flex items-center gap-1.5 truncate">
+<span class="material-symbols-outlined chevron-icon text-text-muted" style="font-size: 16px;">chevron_right</span>
+<span class="material-symbols-outlined text-text-muted" style="font-size: 15px;">folder</span>
+<span class="truncate">Daily</span>
+</span>
+<span class="font-mono text-mono text-text-muted">12</span>
+</button>
+<div class="folder-children hidden">
+<button class="w-full h-7 pl-7 pr-space-sm flex items-center gap-1.5 text-text-secondary hover:bg-bg-hover hover:text-text-primary truncate" type="button">
+<span class="material-symbols-outlined text-text-muted" style="font-size: 14px;">description</span>
+<span class="truncate">2025-05-14.md</span>
+</button>
+</div>
+</div>
+<div class="folder-group">
+<button class="folder-toggle w-full h-7 px-space-sm flex items-center justify-between text-text-secondary hover:bg-bg-hover hover:text-text-primary focus:outline-none" type="button">
+<span class="flex items-center gap-1.5 truncate">
+<span class="material-symbols-outlined chevron-icon text-text-muted" style="font-size: 16px;">chevron_right</span>
+<span class="material-symbols-outlined text-text-muted" style="font-size: 15px;">folder</span>
+<span class="truncate">Specs</span>
+</span>
+<span class="font-mono text-mono text-text-muted">5</span>
+</button>
+<div class="folder-children hidden">
+<button class="w-full h-7 pl-7 pr-space-sm flex items-center gap-1.5 text-text-secondary hover:bg-bg-hover hover:text-text-primary truncate" type="button">
+<span class="material-symbols-outlined text-text-muted" style="font-size: 14px;">description</span>
+<span class="truncate">keyboard-shortcuts.md</span>
+</button>
+</div>
+</div>
+</div>
+</aside>
+<main class="flex-1 min-w-0 flex flex-col bg-bg-canvas">
+<div class="h-9 bg-bg-panel border-b border-border-hairline flex items-center justify-between shrink-0 select-none">
+<div class="flex items-center h-full overflow-x-auto">
+<div class="h-full px-space-md bg-bg-canvas border-r border-border-hairline border-t-2 border-t-border-focus flex items-center gap-space-sm text-text-primary font-chrome text-chrome">
+<span class="material-symbols-outlined text-primary" style="font-size: 14px;">description</span>
+<span>rust-indexing-engine.md</span>
+<button class="text-text-muted hover:text-text-primary rounded p-0.5" type="button">
+<span class="material-symbols-outlined" style="font-size: 14px;">close</span>
+</button>
+</div>
+<button class="h-full px-space-md bg-bg-panel border-r border-border-hairline flex items-center gap-space-sm text-text-secondary hover:bg-bg-hover hover:text-text-primary font-chrome text-chrome" type="button">
+<span class="material-symbols-outlined text-text-muted" style="font-size: 14px;">description</span>
+<span>graph-layout.md</span>
+<span class="material-symbols-outlined text-text-muted hover:text-text-primary" style="font-size: 14px;">close</span>
+</button>
+<button class="h-full px-space-sm text-text-muted hover:text-text-primary hover:bg-bg-hover flex items-center justify-center" title="New Tab" type="button">
+<span class="material-symbols-outlined" style="font-size: 16px;">add</span>
+</button>
+</div>
+<div class="flex items-center gap-space-xs px-space-sm">
+<button class="p-1 rounded text-text-secondary hover:bg-bg-hover hover:text-text-primary" title="Reading View" type="button">
+<span class="material-symbols-outlined" style="font-size: 16px;">menu_book</span>
+</button>
+<button class="p-1 rounded text-text-secondary hover:bg-bg-hover hover:text-text-primary" id="toggle-inspector" title="Toggle Inspector" type="button">
+<span class="material-symbols-outlined" style="font-size: 16px;">dock_to_left</span>
+</button>
+</div>
+</div>
+<div class="flex-1 overflow-y-auto px-space-xl py-space-xl">
+<div class="max-w-3xl mx-auto">
+<div class="mb-space-lg border border-border-hairline bg-bg-panel rounded">
+<button class="w-full px-space-md py-1.5 flex items-center justify-between text-text-secondary hover:text-text-primary font-mono text-mono border-b border-border-hairline" id="yaml-toggle" type="button">
+<span class="flex items-center gap-1.5">
+<span class="material-symbols-outlined" style="font-size: 14px;">expand_more</span>
+<span>Properties</span>
+</span>
+<span class="text-text-muted">updated: 2m ago</span>
+</button>
+<div class="px-space-md py-space-sm flex flex-wrap items-center gap-space-sm" id="yaml-content">
+<span class="font-mono text-mono text-text-muted mr-1">tags:</span>
+<span class="px-2 py-0.5 rounded-full bg-accent-tag/10 text-accent-tag font-mono text-mono border border-accent-tag/20">#rust</span>
+<span class="px-2 py-0.5 rounded-full bg-accent-tag/10 text-accent-tag font-mono text-mono border border-accent-tag/20">#simd</span>
+<span class="px-2 py-0.5 rounded-full bg-accent-tag/10 text-accent-tag font-mono text-mono border border-accent-tag/20">#perf</span>
+</div>
+</div>
+<article class="space-y-space-lg">
+<h1 class="font-headline-lg text-headline-lg text-text-primary flex items-baseline gap-2" id="sec-title">
+<span class="text-text-muted font-mono select-none">#</span>
+<span>Rust Indexing Engine</span>
+</h1>
+<p class="font-body text-body text-text-primary/90">
+              NoteF's core indexing pipeline is engineered for sub-millisecond incremental updates across thousands of Markdown files. By combining
+              <a class="text-accent-link underline decoration-accent-link/40 underline-offset-4 hover:decoration-accent-link font-medium" href="#tantivy">[[tantivy-search]]</a>
+              with a custom
+              <a class="text-accent-link underline decoration-accent-link/40 underline-offset-4 hover:decoration-accent-link font-medium" href="#zero-copy">[[zero-copy-parser]]</a>,
+              the vault remains responsive even during bulk imports.
+            </p>
+<h2 class="font-headline-md text-headline-md text-text-primary pt-space-sm flex items-baseline gap-2" id="sec-pipeline">
+<span class="text-text-muted font-mono select-none">##</span>
+<span>Zero-Allocation Tokenization</span>
+</h2>
+<p class="font-body text-body text-text-primary/90">
+              Incoming UTF-8 byte slices are scanned using SIMD-accelerated newline and delimiter detection. Wikilinks and frontmatter blocks are extracted directly as borrowed slices (<code class="font-mono text-mono bg-bg-elevated px-1.5 py-0.5 rounded border border-border-hairline text-primary">&amp;'a str</code>) without heap allocations.
+            </p>
+<div class="rounded border border-border-hairline bg-bg-panel overflow-hidden">
+<div class="px-space-md py-1.5 bg-bg-elevated border-b border-border-hairline flex items-center justify-between">
+<span class="font-mono text-mono text-text-secondary">src/indexer/scanner.rs</span>
+<span class="font-mono text-mono text-text-muted">rust</span>
+</div>
+<pre class="p-space-md overflow-x-auto font-mono text-mono leading-relaxed text-text-primary"><code><span class="text-primary">pub fn</span> <span class="text-accent-link">scan_vault_batch</span>&lt;'a&gt;(files: &amp;[&amp;'a <span class="text-accent-tag">str</span>]) -&gt; <span class="text-accent-tag">Vec</span>&lt;IndexEntry&lt;'a&gt;&gt; {
+    files
+        .par_iter()
+        .map(|src| {
+            <span class="text-primary">let</span> ast = <span class="text-accent-link">parse_zero_copy</span>(src);
+            IndexEntry::from_ast(ast)
+        })
+        .collect()
+}</code></pre>
+</div>
+<h2 class="font-headline-md text-headline-md text-text-primary pt-space-sm flex items-baseline gap-2" id="sec-benchmarks">
+<span class="text-text-muted font-mono select-none">##</span>
+<span>Throughput Benchmarks</span>
+</h2>
+<p class="font-body text-body text-text-primary/90">
+              On an M3 Max, cold-indexing 1,842 notes completes in <span class="font-mono text-mono text-accent-tag">0.4ms</span> per incremental delta, keeping the UI thread completely unblocked at 120Hz.
+            </p>
+</article>
+</div>
+</div>
+</main>
+<aside class="w-72 shrink-0 bg-bg-panel border-l border-border-hairline flex flex-col min-h-0" id="inspector-panel">
+<div class="p-space-md border-b border-border-hairline">
+<div class="flex items-center justify-between mb-space-sm">
+<span class="font-chrome text-chrome text-text-secondary uppercase tracking-wider" style="font-size: 11px;">Document Outline</span>
+<span class="material-symbols-outlined text-text-muted" style="font-size: 15px;">toc</span>
+</div>
+<nav class="space-y-1 font-chrome text-chrome">
+<a class="block px-2 py-1 rounded text-text-primary bg-bg-elevated border-l-2 border-border-focus truncate" href="#sec-title">
+            Rust Indexing Engine
+          </a>
+<a class="block pl-5 pr-2 py-1 rounded text-text-secondary hover:bg-bg-hover hover:text-text-primary truncate" href="#sec-pipeline">
+            Zero-Allocation Tokenization
+          </a>
+<a class="block pl-5 pr-2 py-1 rounded text-text-secondary hover:bg-bg-hover hover:text-text-primary truncate" href="#sec-benchmarks">
+            Throughput Benchmarks
+          </a>
+</nav>
+</div>
+<div class="flex-1 overflow-y-auto p-space-md space-y-space-md">
+<div class="flex items-center justify-between">
+<span class="font-chrome text-chrome text-text-secondary uppercase tracking-wider" style="font-size: 11px;">Linked Mentions</span>
+<span class="font-mono text-mono text-text-muted bg-bg-elevated px-1.5 py-0.5 rounded border border-border-hairline">6</span>
+</div>
+<button class="w-full text-left p-space-sm rounded bg-bg-elevated border border-border-hairline hover:border-border-focus transition-none group" type="button">
+<div class="flex items-center justify-between mb-1">
+<span class="font-chrome text-chrome text-accent-link group-hover:underline">tantivy-search.md</span>
+<span class="font-mono text-mono text-text-muted">L14</span>
+</div>
+<p class="font-chrome text-chrome text-text-secondary line-clamp-2" style="font-size: 12px;">
+            ...feeds tokenized AST slices directly from <span class="text-text-primary">[[rust-indexing-engine]]</span> into the inverted index...
+          </p>
+</button>
+<button class="w-full text-left p-space-sm rounded bg-bg-elevated border border-border-hairline hover:border-border-focus transition-none group" type="button">
+<div class="flex items-center justify-between mb-1">
+<span class="font-chrome text-chrome text-accent-link group-hover:underline">zero-copy-parser.md</span>
+<span class="font-mono text-mono text-text-muted">L42</span>
+</div>
+<p class="font-chrome text-chrome text-text-secondary line-clamp-2" style="font-size: 12px;">
+            ...lifetime bounds ensure <span class="text-text-primary">[[rust-indexing-engine]]</span> never clones frontmatter strings...
+          </p>
+</button>
+<button class="w-full text-left p-space-sm rounded bg-bg-elevated border border-border-hairline hover:border-border-focus transition-none group" type="button">
+<div class="flex items-center justify-between mb-1">
+<span class="font-chrome text-chrome text-accent-link group-hover:underline">graph-layout.md</span>
+<span class="font-mono text-mono text-text-muted">L08</span>
+</div>
+<p class="font-chrome text-chrome text-text-secondary line-clamp-2" style="font-size: 12px;">
+            ...adjacency list updates are emitted by <span class="text-text-primary">[[rust-indexing-engine]]</span> on save...
+          </p>
+</button>
+</div>
+</aside>
+</div>
+<footer class="h-6 bg-bg-panel border-t border-border-hairline px-space-md flex items-center justify-between shrink-0 select-none">
+<div class="flex items-center gap-space-sm font-mono text-mono text-text-secondary">
+<span class="w-2 h-2 rounded-full bg-accent-tag inline-block"></span>
+<span>Indexed 1,842 notes in 0.4ms | UTF-8 | 412 words | 6 backlinks</span>
+</div>
+<div class="font-mono text-mono text-text-muted">
+      NoteF v0.9.4-rust
+    </div>
+</footer>
+<div class="hidden fixed inset-0 bg-bg-canvas/70 z-50 flex items-start justify-center pt-24" id="command-palette">
+<div class="w-full max-w-xl bg-bg-elevated border border-border-hairline border-t-2 border-t-border-focus rounded overflow-hidden">
+<div class="flex items-center px-space-md py-space-sm border-b border-border-hairline">
+<span class="material-symbols-outlined text-text-muted mr-2" style="font-size: 18px;">search</span>
+<input class="w-full bg-transparent border-0 text-text-primary font-chrome text-chrome placeholder:text-text-muted focus:ring-0 p-0" id="cp-input" placeholder="Jump to note or run command..." type="text"/>
+<span class="font-mono text-mono text-text-muted px-1.5 py-0.5 bg-bg-panel border border-border-hairline rounded">ESC</span>
+</div>
+<div class="p-space-xs font-chrome text-chrome">
+<button class="w-full px-space-md py-1.5 rounded bg-bg-hover text-text-primary flex items-center justify-between" type="button">
+<span>rust-indexing-engine.md</span>
+<span class="font-mono text-mono text-text-muted">Rust-Core/</span>
+</button>
+<button class="w-full px-space-md py-1.5 rounded text-text-secondary hover:bg-bg-hover hover:text-text-primary flex items-center justify-between" type="button">
+<span>tantivy-search.md</span>
+<span class="font-mono text-mono text-text-muted">Rust-Core/</span>
+</button>
+<button class="w-full px-space-md py-1.5 rounded text-text-secondary hover:bg-bg-hover hover:text-text-primary flex items-center justify-between" type="button">
+<span>graph-layout.md</span>
+<span class="font-mono text-mono text-text-muted">Architecture/</span>
+</button>
+</div>
+</div>
+</div>
+<script>
+    document.querySelectorAll('.folder-toggle').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const children = btn.nextElementSibling;
+        const chevron = btn.querySelector('.chevron-icon');
+        if (children) {
+          children.classList.toggle('hidden');
+          if (chevron) {
+            chevron.textContent = children.classList.contains('hidden') ? 'chevron_right' : 'expand_more';
+          }
+        }
+      });
+    });
+
+    const yamlToggle = document.getElementById('yaml-toggle');
+    const yamlContent = document.getElementById('yaml-content');
+    if (yamlToggle && yamlContent) {
+      yamlToggle.addEventListener('click', () => {
+        yamlContent.classList.toggle('hidden');
+      });
+    }
+
+    const toggleInspector = document.getElementById('toggle-inspector');
+    const inspectorPanel = document.getElementById('inspector-panel');
+    if (toggleInspector && inspectorPanel) {
+      toggleInspector.addEventListener('click', () => {
+        inspectorPanel.classList.toggle('hidden');
+      });
+    }
+
+    const cpModal = document.getElementById('command-palette');
+    const cpInput = document.getElementById('cp-input');
+    const btnCp = document.getElementById('btn-command-palette');
+
+    function openCp() {
+      cpModal.classList.remove('hidden');
+      cpInput.focus();
+    }
+    function closeCp() {
+      cpModal.classList.add('hidden');
+    }
+
+    if (btnCp) btnCp.addEventListener('click', openCp);
+    document.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        cpModal.classList.contains('hidden') ? openCp() : closeCp();
+      } else if (e.key === 'Escape' && !cpModal.classList.contains('hidden')) {
+        closeCp();
+      }
+    });
+    cpModal.addEventListener('click', (e) => {
+      if (e.target === cpModal) closeCp();
+    });
+  </script>
+</body></html>

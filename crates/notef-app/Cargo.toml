@@ -1,0 +1,13 @@
+[package]
+name = "notef-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Pure-Rust native desktop UI for the NoteF Markdown knowledge workspace"
+
+[dependencies]
+eframe.workspace = true
+egui.workspace = true
+notef-core = { path = "../notef-core" }
+rfd.workspace = true

@@ -1,0 +1,449 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>NoteF — Quick Switcher &amp; Full-Text Search</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+  tailwind.config = {
+    darkMode: "class",
+    theme: {
+      extend: {
+        "colors": {
+          "error-container": "#93000a",
+          "on-background": "#e4e1ed",
+          "accent-warn": "#F59E0B",
+          "primary-fixed": "#e1e0ff",
+          "on-secondary-fixed": "#001e2c",
+          "secondary-fixed-dim": "#7bd0ff",
+          "accent-link": "#38BDF8",
+          "bg-hover": "#1F2533",
+          "on-tertiary": "#4f2500",
+          "primary": "#c0c1ff",
+          "tertiary-fixed": "#ffdcc5",
+          "on-secondary-fixed-variant": "#004c69",
+          "on-secondary": "#00354a",
+          "surface-container-highest": "#34343d",
+          "primary-container": "#8083ff",
+          "border-focus": "#6366F1",
+          "surface-bright": "#393841",
+          "on-error-container": "#ffdad6",
+          "accent-tag": "#34D399",
+          "error": "#ffb4ab",
+          "surface-container-lowest": "#0d0d15",
+          "text-secondary": "#94A3B8",
+          "outline-variant": "#464554",
+          "on-secondary-container": "#00374d",
+          "on-primary": "#1000a9",
+          "surface-container-high": "#292932",
+          "inverse-primary": "#494bd6",
+          "on-primary-container": "#0d0096",
+          "on-primary-fixed": "#07006c",
+          "surface-variant": "#34343d",
+          "outline": "#908fa0",
+          "surface-container": "#1f1f27",
+          "text-primary": "#E6EAF2",
+          "secondary-fixed": "#c4e7ff",
+          "on-tertiary-fixed": "#301400",
+          "tertiary": "#ffb783",
+          "inverse-on-surface": "#303038",
+          "surface": "#13131b",
+          "inverse-surface": "#e4e1ed",
+          "on-tertiary-fixed-variant": "#703700",
+          "surface-container-low": "#1b1b23",
+          "secondary": "#7bd0ff",
+          "tertiary-fixed-dim": "#ffb783",
+          "border-hairline": "#242A38",
+          "on-surface": "#e4e1ed",
+          "on-tertiary-container": "#452000",
+          "on-primary-fixed-variant": "#2f2ebe",
+          "on-surface-variant": "#c7c4d7",
+          "bg-panel": "#11141B",
+          "surface-tint": "#c0c1ff",
+          "bg-elevated": "#181C26",
+          "accent-error": "#F87171",
+          "on-error": "#690005",
+          "tertiary-container": "#d97721",
+          "surface-dim": "#13131b",
+          "bg-canvas": "#0B0D12",
+          "text-muted": "#64748B",
+          "secondary-container": "#00a6e0",
+          "primary-fixed-dim": "#c0c1ff",
+          "background": "#13131b"
+        },
+        "borderRadius": {
+          "DEFAULT": "0.125rem",
+          "lg": "0.25rem",
+          "xl": "0.5rem",
+          "full": "0.75rem"
+        },
+        "spacing": {
+          "space-lg": "1rem",
+          "space-xs": "0.25rem",
+          "margin": "1.5rem",
+          "space-sm": "0.5rem",
+          "gutter": "1rem",
+          "space-xl": "1.5rem",
+          "space-md": "0.75rem"
+        },
+        "fontFamily": {
+          "headline-md": [
+            "Inter"
+          ],
+          "chrome": [
+            "Inter"
+          ],
+          "mono": [
+            "JetBrains Mono"
+          ],
+          "body": [
+            "Inter"
+          ],
+          "headline-lg": [
+            "Inter"
+          ]
+        },
+        "fontSize": {
+          "headline-md": [
+            "20px",
+            {
+              "lineHeight": "1.3",
+              "letterSpacing": "-0.015em",
+              "fontWeight": "600"
+            }
+          ],
+          "chrome": [
+            "13px",
+            {
+              "lineHeight": "1.4",
+              "fontWeight": "500"
+            }
+          ],
+          "mono": [
+            "12px",
+            {
+              "lineHeight": "1.4",
+              "fontWeight": "400"
+            }
+          ],
+          "body": [
+            "15px",
+            {
+              "lineHeight": "1.65",
+              "fontWeight": "400"
+            }
+          ],
+          "headline-lg": [
+            "28px",
+            {
+              "lineHeight": "1.2",
+              "letterSpacing": "-0.025em",
+              "fontWeight": "700"
+            }
+          ]
+        }
+      },
+    },
+  }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      font-size: 18px;
+      line-height: 1;
+      user-select: none;
+    }
+    @keyframes blink-cursor {
+      0%, 49% { opacity: 1; }
+      50%, 100% { opacity: 0; }
+    }
+    .cursor-blink {
+      animation: blink-cursor 1.05s infinite;
+    }
+  </style>
+</head>
+<body class="bg-bg-canvas text-text-primary font-body text-body antialiased overflow-hidden h-screen w-screen select-none">
+<!-- Background NoteF Desktop Workspace -->
+<div class="flex h-screen w-screen overflow-hidden bg-bg-canvas">
+<!-- 44px Left Icon Rail (SideNavBar) -->
+<aside class="docked full-height left-0 w-11 bg-bg-panel dark:bg-bg-panel border-r border-border-hairline dark:border-border-hairline flex flex-col items-center justify-between h-screen py-space-sm shrink-0 z-10">
+<div class="flex flex-col items-center w-full gap-space-xs">
+<!-- Workspace Brand Anchor -->
+<div class="w-8 h-8 rounded-lg bg-bg-elevated border border-border-hairline flex items-center justify-center mb-space-sm" title="NoteF Vault">
+<span class="text-chrome font-chrome font-bold text-text-primary dark:text-text-primary">N</span>
+</div>
+<!-- Vault Explorer -->
+<button class="w-full h-9 flex items-center justify-center text-text-secondary dark:text-text-secondary hover:bg-bg-hover dark:hover:bg-bg-hover hover:text-text-primary dark:hover:text-text-primary transition-none" title="Vault Explorer" type="button">
+<span class="material-symbols-outlined" data-icon="folder_open">folder_open</span>
+</button>
+<!-- Search (Active) -->
+<button class="w-full h-9 flex items-center justify-center text-primary dark:text-primary border-l-2 border-border-focus dark:border-border-focus bg-bg-elevated dark:bg-bg-elevated hover:bg-bg-hover dark:hover:bg-bg-hover hover:text-text-primary dark:hover:text-text-primary transition-none" title="Search" type="button">
+<span class="material-symbols-outlined" data-icon="search">search</span>
+</button>
+<!-- Knowledge Graph -->
+<button class="w-full h-9 flex items-center justify-center text-text-secondary dark:text-text-secondary hover:bg-bg-hover dark:hover:bg-bg-hover hover:text-text-primary dark:hover:text-text-primary transition-none" title="Knowledge Graph" type="button">
+<span class="material-symbols-outlined" data-icon="hub">hub</span>
+</button>
+<!-- Daily Note -->
+<button class="w-full h-9 flex items-center justify-center text-text-secondary dark:text-text-secondary hover:bg-bg-hover dark:hover:bg-bg-hover hover:text-text-primary dark:hover:text-text-primary transition-none" title="Daily Note" type="button">
+<span class="material-symbols-outlined" data-icon="today">today</span>
+</button>
+</div>
+<!-- Bottom Settings -->
+<div class="flex flex-col items-center w-full">
+<button class="w-full h-9 flex items-center justify-center text-text-secondary dark:text-text-secondary hover:bg-bg-hover dark:hover:bg-bg-hover hover:text-text-primary dark:hover:text-text-primary transition-none" title="Settings" type="button">
+<span class="material-symbols-outlined" data-icon="settings">settings</span>
+</button>
+</div>
+</aside>
+<!-- Main Workspace Area (Sidebar + Editor + Right Panel + Status Bar) -->
+<div class="flex flex-col flex-1 min-w-0 h-screen">
+<div class="flex flex-1 min-h-0">
+<!-- 260px Vault Explorer Sidebar -->
+<aside class="w-[260px] bg-bg-panel border-r border-border-hairline flex flex-col shrink-0">
+<div class="h-9 px-space-md flex items-center justify-between border-b border-border-hairline">
+<div class="flex items-center gap-space-xs">
+<span class="text-chrome font-chrome font-bold text-text-primary">NoteF</span>
+<span class="text-mono font-mono text-text-muted">/ Vault</span>
+</div>
+<span class="text-mono font-mono text-text-muted">42 notes</span>
+</div>
+<div class="flex-1 overflow-y-auto py-space-xs">
+<!-- Folder: Rust-Core -->
+<div class="h-[26px] px-space-sm flex items-center justify-between text-chrome font-chrome text-text-primary hover:bg-bg-hover cursor-pointer">
+<div class="flex items-center gap-space-xs">
+<span class="material-symbols-outlined text-text-muted" style="font-size: 16px;">expand_more</span>
+<span>Rust-Core</span>
+</div>
+<span class="text-mono font-mono text-text-muted">4</span>
+</div>
+<div class="h-[26px] pl-6 pr-space-sm flex items-center gap-space-xs bg-bg-elevated border-l-2 border-border-focus text-chrome font-chrome text-text-primary">
+<span class="material-symbols-outlined text-primary" style="font-size: 15px;">description</span>
+<span class="truncate">rust-indexing-engine.md</span>
+</div>
+<div class="h-[26px] pl-6 pr-space-sm flex items-center gap-space-xs text-chrome font-chrome text-text-secondary hover:bg-bg-hover">
+<span class="material-symbols-outlined text-text-muted" style="font-size: 15px;">description</span>
+<span class="truncate">memory-mapped-vault.md</span>
+</div>
+<div class="h-[26px] pl-6 pr-space-sm flex items-center gap-space-xs text-chrome font-chrome text-text-secondary hover:bg-bg-hover">
+<span class="material-symbols-outlined text-text-muted" style="font-size: 15px;">description</span>
+<span class="truncate">zero-copy-parser.md</span>
+</div>
+<div class="h-[26px] pl-6 pr-space-sm flex items-center gap-space-xs text-chrome font-chrome text-text-secondary hover:bg-bg-hover">
+<span class="material-symbols-outlined text-text-muted" style="font-size: 15px;">description</span>
+<span class="truncate">arena-allocator.md</span>
+</div>
+<!-- Folder: Architecture -->
+<div class="h-[26px] px-space-sm mt-space-xs flex items-center justify-between text-chrome font-chrome text-text-secondary hover:bg-bg-hover cursor-pointer">
+<div class="flex items-center gap-space-xs">
+<span class="material-symbols-outlined text-text-muted" style="font-size: 16px;">expand_more</span>
+<span>Architecture</span>
+</div>
+<span class="text-mono font-mono text-text-muted">3</span>
+</div>
+<div class="h-[26px] pl-6 pr-space-sm flex items-center gap-space-xs text-chrome font-chrome text-text-secondary hover:bg-bg-hover">
+<span class="material-symbols-outlined text-text-muted" style="font-size: 15px;">description</span>
+<span class="truncate">tantivy-search.md</span>
+</div>
+<div class="h-[26px] pl-6 pr-space-sm flex items-center gap-space-xs text-chrome font-chrome text-text-secondary hover:bg-bg-hover">
+<span class="material-symbols-outlined text-text-muted" style="font-size: 15px;">description</span>
+<span class="truncate">crdt-sync-protocol.md</span>
+</div>
+</div>
+</aside>
+<!-- Center Markdown Editor Pane -->
+<main class="flex-1 min-w-[480px] bg-bg-canvas flex flex-col">
+<!-- 36px Tab Strip -->
+<div class="h-9 bg-bg-panel border-b border-border-hairline flex items-center px-space-xs gap-space-xs">
+<div class="h-full px-space-md flex items-center gap-space-sm bg-bg-canvas border-r border-border-hairline border-t-2 border-t-border-focus text-chrome font-chrome text-text-primary">
+<span class="material-symbols-outlined text-primary" style="font-size: 15px;">description</span>
+<span>rust-indexing-engine.md</span>
+</div>
+<div class="h-full px-space-md flex items-center gap-space-sm text-chrome font-chrome text-text-muted">
+<span>tantivy-search.md</span>
+</div>
+</div>
+<!-- Editor Content -->
+<div class="flex-1 overflow-y-auto px-12 py-8 max-w-3xl">
+<div class="flex items-center gap-space-sm mb-space-md">
+<span class="px-2 py-0.5 rounded-full bg-bg-elevated border border-border-hairline text-mono font-mono text-accent-tag">#rust</span>
+<span class="px-2 py-0.5 rounded-full bg-bg-elevated border border-border-hairline text-mono font-mono text-accent-tag">#simd</span>
+<span class="px-2 py-0.5 rounded-full bg-bg-elevated border border-border-hairline text-mono font-mono text-accent-tag">#indexing</span>
+</div>
+<h1 class="text-headline-lg font-headline-lg text-text-primary mb-space-md">Rust Indexing Engine</h1>
+<p class="text-body font-body text-text-secondary mb-space-lg">
+              The core vault scanner processes raw UTF-8 buffers without intermediate allocations. Incoming byte slices are scanned using SIMD-accelerated newline and delimiter detection before feeding tokens into the inverted index.
+            </p>
+<h2 class="text-headline-md font-headline-md text-text-primary mb-space-sm">Zero-Copy Pipeline</h2>
+<p class="text-body font-body text-text-secondary mb-space-md">
+              By pairing <span class="text-accent-link underline decoration-accent-link/50">[[memory-mapped-vault]]</span> with <span class="text-accent-link underline decoration-accent-link/50">[[arena-allocator]]</span>, incremental updates complete in sub-millisecond time even across 50,000+ markdown notes.
+            </p>
+<div class="p-space-md rounded-lg bg-bg-panel border border-border-hairline font-mono text-mono text-text-secondary">
+              pub fn scan_simd_chunks(buf: &amp;[u8]) -&gt; Vec&lt;TokenSlice&gt; { ... }
+            </div>
+</div>
+</main>
+<!-- 260px Right Document Outline & Linked Mentions Panel -->
+<aside class="w-[260px] bg-bg-panel border-l border-border-hairline flex flex-col shrink-0">
+<div class="h-9 px-space-md flex items-center border-b border-border-hairline text-chrome font-chrome text-text-primary">
+            Document Outline
+          </div>
+<div class="p-space-md space-y-space-xs border-b border-border-hairline">
+<div class="text-chrome font-chrome text-primary">Rust Indexing Engine</div>
+<div class="pl-space-md text-chrome font-chrome text-text-secondary">Zero-Copy Pipeline</div>
+<div class="pl-space-md text-chrome font-chrome text-text-secondary">Inverted Index Layout</div>
+</div>
+<div class="h-9 px-space-md flex items-center justify-between border-b border-border-hairline text-chrome font-chrome text-text-primary">
+<span>Linked Mentions</span>
+<span class="text-mono font-mono text-text-muted">3</span>
+</div>
+<div class="p-space-md space-y-space-sm">
+<div class="p-space-sm rounded-lg bg-bg-elevated border border-border-hairline">
+<div class="text-chrome font-chrome text-accent-link">tantivy-search.md</div>
+<div class="text-mono font-mono text-text-muted mt-0.5">...inverted index for sub-millisecond...</div>
+</div>
+<div class="p-space-sm rounded-lg bg-bg-elevated border border-border-hairline">
+<div class="text-chrome font-chrome text-accent-link">zero-copy-parser.md</div>
+<div class="text-mono font-mono text-text-muted mt-0.5">...incremental index updates...</div>
+</div>
+</div>
+</aside>
+</div>
+<!-- 24px Bottom Status Bar -->
+<footer class="h-6 bg-bg-panel border-t border-border-hairline px-space-md flex items-center justify-between text-mono font-mono text-text-muted shrink-0">
+<div class="flex items-center gap-space-lg">
+<span>Rust-Core/rust-indexing-engine.md</span>
+<span>UTF-8</span>
+</div>
+<div class="flex items-center gap-space-lg">
+<span>312 words</span>
+<span class="text-accent-tag">Index: Ready</span>
+</div>
+</footer>
+</div>
+</div>
+<!-- Dark Backdrop Scrim -->
+<div class="fixed inset-0 bg-bg-canvas/75 z-30 flex items-start justify-center pt-[122px]">
+<!-- Centered Quick Switcher & Instant Full-Text Search Modal (640px wide) -->
+<section aria-label="Quick Switcher and Full-Text Search" aria-modal="true" class="w-[640px] bg-bg-elevated rounded-xl border border-border-hairline border-t-2 border-t-border-focus overflow-hidden flex flex-col" role="dialog">
+<!-- 1. Top Input Bar -->
+<div class="flex items-center justify-between px-space-lg h-12 bg-bg-elevated">
+<div class="flex items-center gap-space-md flex-1 min-w-0">
+<span class="material-symbols-outlined text-text-secondary shrink-0" data-icon="search">search</span>
+<div class="flex items-center text-body font-body text-text-primary truncate">
+<span>simd index</span>
+<span class="inline-block w-[2px] h-4 bg-border-focus ml-0.5 cursor-blink"></span>
+</div>
+</div>
+<!-- Right-aligned live latency badge -->
+<div class="shrink-0 ml-space-md px-2.5 py-0.5 rounded-full bg-bg-panel border border-border-hairline font-mono text-mono text-accent-tag">
+          0.3ms · 14 matches
+        </div>
+</div>
+<!-- 2. Filter Mode Pills -->
+<div class="flex items-center gap-space-xs px-space-lg py-space-sm border-t border-b border-border-hairline bg-bg-elevated">
+<button class="px-2.5 py-0.5 rounded-full text-mono font-mono bg-border-focus/20 text-border-focus border border-border-focus" type="button">
+          All
+        </button>
+<button class="px-2.5 py-0.5 rounded-full text-mono font-mono text-text-secondary hover:bg-bg-hover hover:text-text-primary border border-transparent" type="button">
+          Notes
+        </button>
+<button class="px-2.5 py-0.5 rounded-full text-mono font-mono text-text-secondary hover:bg-bg-hover hover:text-text-primary border border-transparent" type="button">
+          Headings
+        </button>
+<button class="px-2.5 py-0.5 rounded-full text-mono font-mono text-text-secondary hover:bg-bg-hover hover:text-text-primary border border-transparent" type="button">
+          #Tags
+        </button>
+<button class="px-2.5 py-0.5 rounded-full text-mono font-mono text-text-secondary hover:bg-bg-hover hover:text-text-primary border border-transparent" type="button">
+          Commands
+        </button>
+</div>
+<!-- 3. Results List (compact, high-density rows) -->
+<div class="flex flex-col divide-y divide-border-hairline/60 max-h-[380px] overflow-y-auto">
+<!-- Result 1 (Active / Selected) -->
+<div class="px-space-lg py-2.5 bg-bg-hover border-l-2 border-l-border-focus flex flex-col gap-0.5 cursor-pointer">
+<div class="flex items-center justify-between gap-space-md">
+<div class="flex items-center gap-space-sm min-w-0">
+<span class="material-symbols-outlined text-primary shrink-0" data-icon="description" style="font-size: 16px;">description</span>
+<span class="text-chrome font-chrome text-text-primary truncate">rust-<span class="text-accent-link">index</span>ing-engine.md</span>
+</div>
+<span class="font-mono text-mono text-text-muted shrink-0">Rust-Core/</span>
+</div>
+<div class="pl-6 text-mono font-mono text-text-secondary truncate">
+            ...byte slices are scanned using <span class="text-accent-link">SIMD</span>-accelerated newline and delimiter...
+          </div>
+</div>
+<!-- Result 2 -->
+<div class="px-space-lg py-2.5 hover:bg-bg-hover flex flex-col gap-0.5 cursor-pointer">
+<div class="flex items-center justify-between gap-space-md">
+<div class="flex items-center gap-space-sm min-w-0">
+<span class="material-symbols-outlined text-text-muted shrink-0" data-icon="description" style="font-size: 16px;">description</span>
+<span class="text-chrome font-chrome text-text-primary truncate">tantivy-search.md</span>
+</div>
+<span class="font-mono text-mono text-text-muted shrink-0">Architecture/</span>
+</div>
+<div class="pl-6 text-mono font-mono text-text-secondary truncate">
+            ...feeds tokenized AST slices directly into the inverted <span class="text-accent-link">index</span> for sub-millisecond...
+          </div>
+</div>
+<!-- Result 3 -->
+<div class="px-space-lg py-2.5 hover:bg-bg-hover flex flex-col gap-0.5 cursor-pointer">
+<div class="flex items-center justify-between gap-space-md">
+<div class="flex items-center gap-space-sm min-w-0">
+<span class="material-symbols-outlined text-text-muted shrink-0" data-icon="description" style="font-size: 16px;">description</span>
+<span class="text-chrome font-chrome text-text-primary truncate">memory-mapped-vault.md</span>
+</div>
+<span class="font-mono text-mono text-text-muted shrink-0">Rust-Core/</span>
+</div>
+<div class="pl-6 text-mono font-mono text-text-secondary truncate">
+            ...zero-copy <span class="text-accent-link">SIMD</span> byte scanning over mmap regions...
+          </div>
+</div>
+<!-- Result 4 -->
+<div class="px-space-lg py-2.5 hover:bg-bg-hover flex flex-col gap-0.5 cursor-pointer">
+<div class="flex items-center justify-between gap-space-md">
+<div class="flex items-center gap-space-sm min-w-0">
+<span class="material-symbols-outlined text-text-muted shrink-0" data-icon="description" style="font-size: 16px;">description</span>
+<span class="text-chrome font-chrome text-text-primary truncate">zero-copy-parser.md</span>
+</div>
+<span class="font-mono text-mono text-text-muted shrink-0">Rust-Core/</span>
+</div>
+<div class="pl-6 text-mono font-mono text-text-secondary truncate">
+            ...avoids heap allocations during incremental <span class="text-accent-link">index</span> updates...
+          </div>
+</div>
+<!-- Result 5 -->
+<div class="px-space-lg py-2.5 hover:bg-bg-hover flex flex-col gap-0.5 cursor-pointer">
+<div class="flex items-center justify-between gap-space-md">
+<div class="flex items-center gap-space-sm min-w-0">
+<span class="material-symbols-outlined text-text-muted shrink-0" data-icon="description" style="font-size: 16px;">description</span>
+<span class="text-chrome font-chrome text-text-primary truncate">arena-allocator.md</span>
+</div>
+<span class="font-mono text-mono text-text-muted shrink-0">Rust-Core/</span>
+</div>
+<div class="pl-6 text-mono font-mono text-text-secondary truncate">
+            ...bump-allocated AST nodes for fast <span class="text-accent-link">SIMD</span> tokenization...
+          </div>
+</div>
+</div>
+<!-- 4. Footer Bar inside Modal -->
+<div class="px-space-lg py-2 border-t border-border-hairline bg-bg-panel flex items-center justify-between font-mono text-mono text-text-muted">
+<div class="flex items-center gap-space-md flex-wrap">
+<span><span class="text-text-secondary">↑↓</span> Navigate</span>
+<span>·</span>
+<span><span class="text-text-secondary">Enter</span> Open</span>
+<span>·</span>
+<span><span class="text-text-secondary">Ctrl+Enter</span> Open in Split</span>
+<span>·</span>
+<span><span class="text-text-secondary">Esc</span> Close</span>
+</div>
+</div>
+</section>
+</div>
+</body></html>
