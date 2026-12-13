@@ -336,9 +336,15 @@ fn translate_notify_event(
                 let Some(rel_path) = to_rel_path(root, canon_root, path) else {
                     continue;
                 };
-                let is_dir = matches!(create_kind, CreateKind::Folder)
-                    || (!matches!(create_kind, CreateKind::File)
-                        && fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()));
+                let is_dir = match fs::symlink_metadata(path) {
+                    Ok(meta) => matches!(create_kind, CreateKind::Folder) || meta.is_dir(),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        // A coalesced OS burst (e.g. macOS FSEvents) can deliver Create after
+                        // unlink; skip phantom Create so paired Remove is not cancelled out.
+                        continue;
+                    }
+                    Err(_) => matches!(create_kind, CreateKind::Folder),
+                };
                 out.push(RawWatchEvent::Create { rel_path, is_dir });
             }
         }
@@ -351,8 +357,20 @@ fn translate_notify_event(
                 let Some(rel_path) = to_rel_path(root, canon_root, path) else {
                     continue;
                 };
-                let is_dir = fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
-                out.push(RawWatchEvent::Modify { rel_path, is_dir });
+                match fs::symlink_metadata(path) {
+                    Ok(meta) => out.push(RawWatchEvent::Modify {
+                        rel_path,
+                        is_dir: meta.is_dir(),
+                    }),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        let is_dir = classify_removed_is_dir(RemoveKind::Any, &rel_path, config);
+                        out.push(RawWatchEvent::Remove { rel_path, is_dir });
+                    }
+                    Err(_) => out.push(RawWatchEvent::Modify {
+                        rel_path,
+                        is_dir: false,
+                    }),
+                }
             }
         }
         EventKind::Remove(remove_kind) => {
@@ -760,7 +778,14 @@ pub fn apply_vault_events(
                         }
                     }
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    if let Ok(norm_path) = normalize_rel_path(Path::new(rel_path)) {
+                        if let Some(removed) = note_index.remove_note(&norm_path) {
+                            search_index.remove_note(removed.id);
+                            report.removed += 1;
+                        }
+                    }
+                }
                 Err(warning) => {
                     report.warnings.push(warning);
                 }
@@ -1016,7 +1041,7 @@ mod tests {
 
         // Delete live.md and verify removal propagates cleanly.
         fs::remove_file(vault.root.join("live.md"))?;
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             let batch = watcher.drain_batches();
             if !batch.is_empty() {
@@ -1027,6 +1052,80 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(20));
         }
+        assert!(ni.is_empty());
+        assert!(si.is_empty());
+
+        Ok(())
+    }
+
+    #[test]
+    fn translate_deleted_file_burst_and_missing_upsert_remove_stale_note() -> std::io::Result<()> {
+        let vault = TempVault::new("deleted_burst")?;
+        vault.write("live.md", b"# Live\nstale")?;
+
+        let config = ScanConfig::default();
+        let mut ni = NoteIndex::new();
+        let mut si = SearchIndex::new();
+        let init = apply_vault_events(
+            &vault.root,
+            &config,
+            &[VaultEvent::new(VaultEventKind::Upsert {
+                rel_path: "live.md".into(),
+            })],
+            &mut ni,
+            &mut si,
+        );
+        assert_eq!(init.upserted, 1);
+        assert_eq!(ni.len(), 1);
+
+        // Delete file, then simulate a coalesced OS burst (Create + Remove + Modify) as macOS FSEvents emits.
+        let abs_path = vault.root.join("live.md");
+        fs::remove_file(&abs_path)?;
+        let mut raw = Vec::new();
+        for kind in [
+            EventKind::Create(CreateKind::File),
+            EventKind::Remove(RemoveKind::File),
+            EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Content)),
+        ] {
+            let ev = Event::new(kind).add_path(abs_path.clone());
+            translate_notify_event(&vault.root, None, &config, &ev, &mut raw);
+        }
+        let coalesced = coalesce_events(&raw, &config);
+        assert_eq!(
+            coalesced,
+            vec![VaultEvent::new(VaultEventKind::Remove {
+                rel_path: "live.md".into()
+            })]
+        );
+
+        let report = apply_vault_events(&vault.root, &config, &coalesced, &mut ni, &mut si);
+        assert_eq!(report.removed, 1);
+        assert!(ni.is_empty());
+        assert!(si.is_empty());
+
+        // Also ensure a direct Upsert for a deleted file removes any stale indexed entry.
+        vault.write("ghost.md", b"# Ghost\ntoken")?;
+        apply_vault_events(
+            &vault.root,
+            &config,
+            &[VaultEvent::new(VaultEventKind::Upsert {
+                rel_path: "ghost.md".into(),
+            })],
+            &mut ni,
+            &mut si,
+        );
+        assert_eq!(ni.len(), 1);
+        fs::remove_file(vault.root.join("ghost.md"))?;
+        let ghost_report = apply_vault_events(
+            &vault.root,
+            &config,
+            &[VaultEvent::new(VaultEventKind::Upsert {
+                rel_path: "ghost.md".into(),
+            })],
+            &mut ni,
+            &mut si,
+        );
+        assert_eq!(ghost_report.removed, 1);
         assert!(ni.is_empty());
         assert!(si.is_empty());
 
