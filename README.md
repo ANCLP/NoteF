@@ -38,5 +38,3 @@ cargo clippy --workspace --all-targets -- -D warnings
 ## License & Support
 
 NoteF is open source under the [MIT License](LICENSE).
-
-If you find NoteF useful, consider supporting development (e.g., via Buy Me a Coffee / GitHub Sponsors).
