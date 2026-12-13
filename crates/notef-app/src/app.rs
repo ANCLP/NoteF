@@ -13,6 +13,7 @@ use notef_core::index::fnv1a_64;
 use notef_core::NoteId;
 
 use crate::graph_sim::{GraphConfig, GraphSimulation};
+use crate::launch::{save_last_vault, LaunchTarget};
 use crate::theme::{
     self, ACCENT_LINK, ACCENT_WARN, BG_CANVAS, BG_ELEVATED, BG_PANEL, BORDER_FOCUS,
     BORDER_HAIRLINE, FONT_CHROME_SIZE, FONT_MONO_SIZE, ICON_RAIL_WIDTH, INSPECTOR_WIDTH,
@@ -62,6 +63,8 @@ pub struct NoteFApp {
     banner: Option<(bool, String)>,
     last_save_dispatch: Option<(NoteId, u64, Instant)>,
     pending_scroll_line: Option<(NoteId, u32)>,
+    pending_initial_note: Option<String>,
+    persist_last_vault: bool,
     query_request_id: u64,
 }
 
@@ -71,11 +74,25 @@ impl NoteFApp {
         cc: &eframe::CreationContext<'_>,
         initial_vault: Option<PathBuf>,
     ) -> Result<Self, String> {
+        Self::with_launch(
+            cc,
+            LaunchTarget {
+                vault_root: initial_vault,
+                initial_note_rel_path: None,
+            },
+        )
+    }
+
+    /// Initializes the theme, spawns `notef-vault-worker`, and applies a resolved [`LaunchTarget`].
+    pub fn with_launch(
+        cc: &eframe::CreationContext<'_>,
+        launch: LaunchTarget,
+    ) -> Result<Self, String> {
         theme::apply_theme(&cc.egui_ctx);
         let worker = VaultWorkerHandle::spawn(Some(cc.egui_ctx.clone()))
             .map_err(|e| format!("failed to spawn vault worker: {e}"))?;
 
-        if let Some(path) = initial_vault {
+        if let Some(path) = launch.vault_root {
             let _ = worker.send(WorkerCommand::OpenVault(path));
         }
 
@@ -102,6 +119,8 @@ impl NoteFApp {
             banner: None,
             last_save_dispatch: None,
             pending_scroll_line: None,
+            pending_initial_note: launch.initial_note_rel_path,
+            persist_last_vault: cfg!(not(test)),
             query_request_id: 0,
         })
     }
@@ -122,6 +141,17 @@ impl NoteFApp {
                 first_note,
                 warnings,
             } => {
+                if self.persist_last_vault {
+                    save_last_vault(&snapshot.vault_root);
+                }
+                let target_rel_path = self.pending_initial_note.take();
+                let target_note_id = target_rel_path.as_ref().and_then(|rel| {
+                    snapshot
+                        .notes
+                        .iter()
+                        .find(|n| n.rel_path == *rel)
+                        .map(|n| n.id)
+                });
                 self.vault = Some(snapshot);
                 self.tabs.clear();
                 self.active_tab = 0;
@@ -131,6 +161,16 @@ impl NoteFApp {
                 self.graph_sim = GraphSimulation::default();
                 if let Some(detail) = first_note {
                     self.open_detail_in_tab(*detail, true, false, None);
+                }
+                if let Some(note_id) = target_note_id {
+                    let already_open = self.tabs.iter().any(|tab| tab.note_id == note_id);
+                    if !already_open {
+                        let _ = self.worker.send(WorkerCommand::LoadNote {
+                            note_id,
+                            open_in_new_tab: false,
+                            open_in_split: false,
+                        });
+                    }
                 }
                 if !warnings.is_empty() {
                     self.banner = Some((
@@ -1669,6 +1709,8 @@ mod tests {
             banner: None,
             last_save_dispatch: None,
             pending_scroll_line: None,
+            pending_initial_note: None,
+            persist_last_vault: false,
             query_request_id: 0,
         };
         (app, idx)

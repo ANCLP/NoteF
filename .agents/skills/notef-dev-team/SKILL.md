@@ -23,7 +23,7 @@ This skill adapts the NoteF `Architect -> Coder <-> Reviewer` pipeline from [dev
 
 ## How to Run
 
-1. Read [run-workflow skill](file:///C:/Users/jayad/.gemini/antigravity-cli/builtin/skills/run-workflow/SKILL.md) if not already loaded in the session.
+1. Read Antigravity's built-in `run-workflow` skill (`SKILL.md`) if not already loaded in the session.
 2. Call `run_workflow` with:
    - `ScriptPath`: `<workspace_root>/.agents/skills/notef-dev-team/scripts/dev_team_workflow.py`
    - `Description`: Short summary of the NoteF task

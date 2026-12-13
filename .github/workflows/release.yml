@@ -1,0 +1,336 @@
+name: Release Installers
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version string for dry-run artifacts (e.g. 0.1.0)"
+        required: false
+        default: "0.1.0-dev"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    name: Windows (x86_64 .exe installer & portable)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $v = $env:GITHUB_REF_NAME -replace '^v', ''
+          } elseif ("${{ inputs.version }}" -ne "") {
+            $v = "${{ inputs.version }}" -replace '^v', ''
+          } else {
+            $v = "0.1.0-dev"
+          }
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release -p notef-app --bin NoteF
+
+      - name: Package portable zip & NSIS setup.exe
+        shell: pwsh
+        env:
+          WINDOWS_PFX_BASE64: ${{ secrets.WINDOWS_PFX_BASE64 }}
+          WINDOWS_PFX_PASSWORD: ${{ secrets.WINDOWS_PFX_PASSWORD }}
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          New-Item -ItemType Directory -Force -Path dist, dist_portable | Out-Null
+
+          $signtool = $null
+          if ($env:WINDOWS_PFX_BASE64 -and $env:WINDOWS_PFX_PASSWORD) {
+            $pfxPath = Join-Path $env:RUNNER_TEMP "codesign.pfx"
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_PFX_BASE64))
+            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+              Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+            if (-not $signtool) { throw "signtool.exe not found on runner" }
+            & $signtool sign /f $pfxPath /p $env:WINDOWS_PFX_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 "target/release/NoteF.exe"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          Copy-Item target/release/NoteF.exe dist_portable/NoteF.exe
+          Copy-Item README.md dist_portable/README.md
+          Copy-Item LICENSE dist_portable/LICENSE
+          Compress-Archive -Path dist_portable/* -DestinationPath "dist/NoteF-$ver-x86_64-windows.zip" -Force
+
+          $makensis = Get-Command makensis -ErrorAction SilentlyContinue
+          if (-not $makensis) {
+            $defaultPath = "C:\Program Files (x86)\NSIS\makensis.exe"
+            if (Test-Path $defaultPath) {
+              $makensis = $defaultPath
+            } else {
+              choco install nsis -y
+              $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+            }
+          } else {
+            $makensis = $makensis.Source
+          }
+
+          $binAbs = (Resolve-Path "target/release/NoteF.exe").Path
+          $iconAbs = (Resolve-Path "crates/notef-app/assets/notef.ico").Path
+          $outAbs = Join-Path (Resolve-Path "dist").Path "NoteF-$ver-x86_64-setup.exe"
+          & $makensis "/DVERSION=$ver" "/DBINARY_PATH=$binAbs" "/DICON_PATH=$iconAbs" "/DOUT_FILE=$outAbs" "packaging/windows/installer.nsi"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          if ($signtool) {
+            $pfxPath = Join-Path $env:RUNNER_TEMP "codesign.pfx"
+            & $signtool sign /f $pfxPath /p $env:WINDOWS_PFX_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $outAbs
+            $rc = $LASTEXITCODE
+            Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
+            if ($rc -ne 0) { exit $rc }
+          }
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist/*
+
+  build-macos:
+    name: macOS (Universal .app & .dmg)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            V="${GITHUB_REF_NAME#v}"
+          elif [ -n "${{ inputs.version }}" ]; then
+            V="${{ inputs.version }}"
+            V="${V#v}"
+          else
+            V="0.1.0-dev"
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain (arm64 + x86_64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Apple Silicon & Intel binaries
+        run: |
+          cargo build --release -p notef-app --bin NoteF --target aarch64-apple-darwin
+          cargo build --release -p notef-app --bin NoteF --target x86_64-apple-darwin
+
+      - name: Bundle NoteF.app and NoteF.dmg
+        env:
+          APPLE_CERT_P12_BASE64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          VER="${{ steps.ver.outputs.version }}"
+          mkdir -p dist dmg_stage/NoteF.app/Contents/MacOS dmg_stage/NoteF.app/Contents/Resources
+
+          lipo -create \
+            target/aarch64-apple-darwin/release/NoteF \
+            target/x86_64-apple-darwin/release/NoteF \
+            -output dmg_stage/NoteF.app/Contents/MacOS/NoteF
+          chmod +x dmg_stage/NoteF.app/Contents/MacOS/NoteF
+
+          cp crates/notef-app/assets/notef.icns dmg_stage/NoteF.app/Contents/Resources/notef.icns
+          sed "s/__VERSION__/${VER}/g" packaging/macos/Info.plist > dmg_stage/NoteF.app/Contents/Info.plist
+
+          KEYCHAIN_PATH=""
+          cleanup_keychain() {
+            if [ -n "$KEYCHAIN_PATH" ] && [ -f "$KEYCHAIN_PATH" ]; then
+              security delete-keychain "$KEYCHAIN_PATH" || true
+            fi
+            rm -f "${RUNNER_TEMP}/apple_cert.p12"
+          }
+          trap cleanup_keychain EXIT
+
+          SIGN_IDENTITY="-"
+          CODESIGN_FLAGS="--force --deep"
+          if [ -n "${APPLE_CERT_P12_BASE64:-}" ] && [ -n "${APPLE_CERT_PASSWORD:-}" ]; then
+            KEYCHAIN_PATH="${RUNNER_TEMP}/notef-signing.keychain-db"
+            KEYCHAIN_PW="$(openssl rand -hex 24)"
+            echo "$APPLE_CERT_P12_BASE64" | base64 --decode > "${RUNNER_TEMP}/apple_cert.p12"
+
+            security create-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN_PATH"
+            security import "${RUNNER_TEMP}/apple_cert.p12" -k "$KEYCHAIN_PATH" -P "$APPLE_CERT_PASSWORD" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PW" "$KEYCHAIN_PATH"
+            security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+
+            SIGN_IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | awk -F'"' '/Developer ID Application/ {print $2; exit}')"
+            if [ -z "$SIGN_IDENTITY" ]; then
+              echo "No 'Developer ID Application' identity found in imported .p12" >&2
+              exit 1
+            fi
+            CODESIGN_FLAGS="--force --deep --options runtime --timestamp"
+          fi
+
+          # Ad-hoc when unsigned (prevents Apple Silicon launch errors), or Developer ID when secrets are configured.
+          codesign $CODESIGN_FLAGS --sign "$SIGN_IDENTITY" dmg_stage/NoteF.app
+
+          ln -s /Applications dmg_stage/Applications
+          DMG_OUT="dist/NoteF-${VER}-universal.dmg"
+          hdiutil create \
+            -volname "NoteF" \
+            -srcfolder dmg_stage \
+            -ov \
+            -format UDZO \
+            "$DMG_OUT"
+
+          if [ "$SIGN_IDENTITY" != "-" ]; then
+            codesign --force --timestamp --sign "$SIGN_IDENTITY" "$DMG_OUT"
+            if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ] && [ -n "${APPLE_APP_PASSWORD:-}" ]; then
+              xcrun notarytool submit "$DMG_OUT" \
+                --apple-id "$APPLE_ID" \
+                --team-id "$APPLE_TEAM_ID" \
+                --password "$APPLE_APP_PASSWORD" \
+                --wait
+              xcrun stapler staple "$DMG_OUT"
+            fi
+          fi
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: dist/*
+
+  build-linux:
+    name: Linux (x86_64 .deb & .tar.gz)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            V="${GITHUB_REF_NAME#v}"
+          elif [ -n "${{ inputs.version }}" ]; then
+            V="${{ inputs.version }}"
+            V="${V#v}"
+          else
+            V="0.1.0-dev"
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+
+      - name: Install Linux desktop dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libgtk-3-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libssl-dev \
+            libfontconfig1-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release -p notef-app --bin NoteF
+
+      - name: Package .tar.gz and .deb
+        run: |
+          VER="${{ steps.ver.outputs.version }}"
+          mkdir -p dist "tar_stage/NoteF-${VER}-x86_64-linux"
+
+          cp target/release/NoteF "tar_stage/NoteF-${VER}-x86_64-linux/NoteF"
+          chmod +x "tar_stage/NoteF-${VER}-x86_64-linux/NoteF"
+          cp packaging/linux/in.utiloom.notef.desktop "tar_stage/NoteF-${VER}-x86_64-linux/"
+          cp crates/notef-app/assets/notef.png "tar_stage/NoteF-${VER}-x86_64-linux/in.utiloom.notef.png"
+          cp README.md LICENSE "tar_stage/NoteF-${VER}-x86_64-linux/"
+          tar -C tar_stage -czf "dist/NoteF-${VER}-x86_64-linux.tar.gz" "NoteF-${VER}-x86_64-linux"
+
+          DEB_VER="${VER//-/\~}"
+          mkdir -p deb_pkg/DEBIAN \
+            deb_pkg/usr/bin \
+            deb_pkg/usr/share/applications \
+            deb_pkg/usr/share/icons/hicolor/512x512/apps
+          cp target/release/NoteF deb_pkg/usr/bin/NoteF
+          chmod 0755 deb_pkg/usr/bin/NoteF
+          cp packaging/linux/in.utiloom.notef.desktop deb_pkg/usr/share/applications/in.utiloom.notef.desktop
+          chmod 0644 deb_pkg/usr/share/applications/in.utiloom.notef.desktop
+          cp crates/notef-app/assets/notef.png deb_pkg/usr/share/icons/hicolor/512x512/apps/in.utiloom.notef.png
+          chmod 0644 deb_pkg/usr/share/icons/hicolor/512x512/apps/in.utiloom.notef.png
+
+          printf '%s\n' \
+            "Package: notef" \
+            "Version: ${DEB_VER}" \
+            "Section: editors" \
+            "Priority: optional" \
+            "Architecture: amd64" \
+            "Maintainer: utiloom.in <support@utiloom.in>" \
+            "Homepage: https://utiloom.in" \
+            "Depends: libgtk-3-0, libxkbcommon0, libfontconfig1" \
+            "Description: Local-first pure-Rust Markdown knowledge workspace" \
+            " NoteF is a fast, local-first desktop Markdown note workspace with" \
+            " wikilinks, backlinks, full-text search, and interactive graph view." \
+            > deb_pkg/DEBIAN/control
+          dpkg-deb --build --root-owner-group deb_pkg "dist/NoteF-${VER}-x86_64.deb"
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist/*
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-macos, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        working-directory: release-assets
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Upload combined dry-run artifacts
+        if: "!startsWith(github.ref, 'refs/tags/v')"
+        uses: actions/upload-artifact@v4
+        with:
+          name: notef-release-bundle
+          path: release-assets/*
+
+      - name: Create & upload GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*

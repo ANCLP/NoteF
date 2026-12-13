@@ -9,6 +9,7 @@
 pub mod app;
 pub mod export;
 pub mod graph_sim;
+pub mod launch;
 pub mod theme;
 pub mod views;
 pub mod worker;
