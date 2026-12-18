@@ -1,0 +1,16 @@
+[package]
+name = "notef-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Pure-Rust synchronous stdio MCP server for NoteF Markdown vaults"
+
+[[bin]]
+name = "notef-mcp"
+path = "src/main.rs"
+
+[dependencies]
+notef-core = { path = "../notef-core" }
+serde.workspace = true
+serde_json.workspace = true

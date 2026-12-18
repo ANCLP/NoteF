@@ -19,13 +19,13 @@ use notef_core::index::fnv1a_64;
 use notef_core::{
     apply_vault_events, convert_unlinked_mention, evaluate_query, extract_notef_query_blocks,
     find_unlinked_mentions, load_single_note, load_vault_cache, normalize_rel_path, parse_markdown,
-    save_vault_cache, scan_vault, scan_vault_metadata, CachedNoteEntry, FrontmatterValue, NoteId,
-    NoteIndex, NoteRecord, OwnedHeading, QueryError, QueryResult, ScanConfig, SearchIndex,
-    SearchMode, SearchQuery, SearchResponse, UnlinkedMention, UpsertOutcome, VaultCache,
-    VaultEvent, VaultEventKind, VaultWatcher, WatchConfig,
+    rewrite_wikilinks_for_rename, save_vault_cache, scan_vault, scan_vault_metadata,
+    CachedNoteEntry, FrontmatterValue, NoteId, NoteIndex, NoteRecord, OwnedHeading, QueryError,
+    QueryResult, ScanConfig, SearchIndex, SearchMode, SearchQuery, SearchResponse, UnlinkedMention,
+    UpsertOutcome, VaultCache, VaultEvent, VaultEventKind, VaultWatcher, WatchConfig,
 };
 
-use crate::export::{export_note, ExportFormat};
+use crate::export::{export_note_bytes, ExportFormat};
 use crate::graph_sim::{GraphConfig, GraphSimulation};
 
 const WORKER_POLL_TIMEOUT: Duration = Duration::from_millis(50);
@@ -1933,7 +1933,7 @@ impl VaultWorker {
                         Err(_) => continue,
                     },
                 };
-                if let Some(rewritten) = rewrite_incoming_wikilinks(
+                if let Some(rewritten) = rewrite_wikilinks_for_rename(
                     &src_content,
                     &old_rec.rel_path,
                     &old_rec.stem,
@@ -2373,7 +2373,7 @@ impl VaultWorker {
             }
         };
 
-        let exported = export_note(&rec.title, &markdown, format);
+        let exported = export_note_bytes(&rec.title, &markdown, format);
         if let Some(parent) = dest_path.parent() {
             if !parent.as_os_str().is_empty() {
                 if let Err(err) = fs::create_dir_all(parent) {
@@ -2385,7 +2385,7 @@ impl VaultWorker {
                 }
             }
         }
-        if let Err(err) = fs::write(dest_path, exported.as_bytes()) {
+        if let Err(err) = fs::write(dest_path, &exported) {
             self.emit(WorkerEvent::Error(format!(
                 "Failed to write export `{}`: {err}",
                 dest_path.display()
@@ -2461,8 +2461,7 @@ fn validate_segment_chars(seg: &str, skip_hidden: bool) -> Result<(), String> {
 /// Rewrites incoming `[[wikilinks]]` and `![[embeds]]` in `src_content` pointing to
 /// `old_rel_path`/`old_stem` so they target `new_rel_path`/`new_stem`.
 ///
-/// Uses [`notef_core::parse_markdown`] so frontmatter, fenced code blocks, inline code,
-/// and escaped `\[[` are never modified. Returns `None` when no wikilinks changed.
+/// Delegates to [`notef_core::rewrite_wikilinks_for_rename`].
 #[must_use]
 pub fn rewrite_incoming_wikilinks(
     src_content: &str,
@@ -2472,80 +2471,14 @@ pub fn rewrite_incoming_wikilinks(
     new_stem: &str,
     new_id_unique_stem: bool,
 ) -> Option<String> {
-    let parsed = parse_markdown(src_content);
-    if parsed.wikilinks.is_empty() {
-        return None;
-    }
-
-    let old_no_ext_lower = strip_md_lower(old_rel_path);
-    let old_stem_lower = old_stem.trim().to_lowercase();
-    let new_no_ext = strip_md_preserving_case(new_rel_path);
-
-    let mut out = String::with_capacity(src_content.len());
-    let mut cursor = 0usize;
-    let mut changed = false;
-
-    for wl in &parsed.wikilinks {
-        if wl.span.start < cursor
-            || wl.span.end > src_content.len()
-            || !src_content.is_char_boundary(wl.span.start)
-            || !src_content.is_char_boundary(wl.span.end)
-        {
-            continue;
-        }
-
-        let cleaned = wl.target.trim().replace('\\', "/");
-        let cleaned = cleaned.trim_start_matches("./");
-        if cleaned.is_empty() {
-            continue;
-        }
-
-        let had_slash = cleaned.contains('/');
-        let target_no_ext_lower = strip_md_lower(cleaned);
-        let matches = if had_slash {
-            target_no_ext_lower == old_no_ext_lower
-        } else {
-            target_no_ext_lower == old_no_ext_lower || target_no_ext_lower == old_stem_lower
-        };
-        if !matches {
-            continue;
-        }
-
-        let ext_suffix = if ends_with_md_ignore_case(cleaned) {
-            &cleaned[cleaned.len() - 3..]
-        } else {
-            ""
-        };
-
-        let base_target = if had_slash || !new_id_unique_stem {
-            new_no_ext
-        } else {
-            new_stem
-        };
-
-        out.push_str(&src_content[cursor..wl.span.start]);
-        out.push_str(if wl.is_embed { "![[" } else { "[[" });
-        out.push_str(base_target);
-        out.push_str(ext_suffix);
-        if let Some(h) = wl.heading {
-            out.push('#');
-            out.push_str(h);
-        }
-        if let Some(a) = wl.alias {
-            out.push('|');
-            out.push_str(a);
-        }
-        out.push_str("]]");
-
-        cursor = wl.span.end;
-        changed = true;
-    }
-
-    if !changed {
-        return None;
-    }
-    out.push_str(&src_content[cursor..]);
-    Some(out)
+    rewrite_wikilinks_for_rename(
+        src_content,
+        old_rel_path,
+        old_stem,
+        new_rel_path,
+        new_stem,
+        new_id_unique_stem,
+    )
 }
 
 fn pick_first_note_id(snapshot: &VaultSnapshot) -> Option<NoteId> {
@@ -2587,14 +2520,6 @@ fn prune_folder_subtree(set: &mut BTreeSet<String>, dir: &str) {
 fn ends_with_md_ignore_case(s: &str) -> bool {
     let bytes = s.as_bytes();
     bytes.len() >= 3 && bytes[bytes.len() - 3..].eq_ignore_ascii_case(b".md")
-}
-
-fn strip_md_preserving_case(s: &str) -> &str {
-    if ends_with_md_ignore_case(s) {
-        &s[..s.len() - 3]
-    } else {
-        s
-    }
 }
 
 fn extract_line_excerpt(text: &str, line_num: u32) -> String {

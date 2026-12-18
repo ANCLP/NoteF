@@ -142,6 +142,7 @@ pub fn render_icon_rail(
     center_mode: CenterMode,
     split_active: bool,
     quick_switcher_open: bool,
+    mcp_open: bool,
     actions: &mut Vec<UiAction>,
 ) {
     ui.set_width(ICON_RAIL_WIDTH);
@@ -211,6 +212,9 @@ pub fn render_icon_rail(
             if rail_button(ui, RailIcon::OpenVault, false, "Open Another Vault...") {
                 actions.push(UiAction::OpenVaultDialog);
             }
+            if rail_button(ui, RailIcon::Mcp, mcp_open, "MCP Server Setup") {
+                actions.push(UiAction::OpenMcpConfig);
+            }
         });
     });
 }
@@ -222,6 +226,7 @@ enum RailIcon {
     Graph,
     Split,
     NewNote,
+    Mcp,
     OpenVault,
 }
 
@@ -299,6 +304,13 @@ fn paint_rail_icon(painter: &egui::Painter, c: Pos2, icon: RailIcon, color: Colo
             painter.rect_stroke(page, 2.0, stroke, egui::StrokeKind::Inside);
             painter.line_segment([c - Vec2::new(3.5, 0.0), c + Vec2::new(3.5, 0.0)], stroke);
             painter.line_segment([c - Vec2::new(0.0, 3.5), c + Vec2::new(0.0, 3.5)], stroke);
+        }
+        RailIcon::Mcp => {
+            let box_rect = Rect::from_center_size(c, Vec2::new(15.0, 11.0));
+            painter.rect_stroke(box_rect, 2.0, stroke, egui::StrokeKind::Inside);
+            painter.circle_filled(c - Vec2::new(3.5, 0.0), 1.6, color);
+            painter.circle_filled(c + Vec2::new(3.5, 0.0), 1.6, color);
+            painter.line_segment([c - Vec2::new(1.8, 0.0), c + Vec2::new(1.8, 0.0)], stroke);
         }
         RailIcon::OpenVault => {
             let box_rect = Rect::from_center_size(c, Vec2::new(14.0, 14.0));

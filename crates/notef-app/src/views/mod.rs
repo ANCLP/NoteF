@@ -2,13 +2,17 @@
 
 pub mod editor;
 pub mod graph;
+pub mod mcp_config;
 pub mod quick_switcher;
+pub mod table_editor;
 pub mod workspace;
 
 use std::ops::Range;
 use std::path::PathBuf;
 
-use notef_core::{NoteId, OwnedHeading, SearchMode, SearchResponse, UnlinkedMention};
+use notef_core::{
+    MarkdownTable, NoteId, OwnedHeading, SearchMode, SearchResponse, UnlinkedMention,
+};
 
 use crate::export::ExportFormat;
 use crate::worker::{BacklinkPreview, EvaluatedQueryBlock};
@@ -95,6 +99,8 @@ pub struct OpenTab {
     pub query_request_id: u64,
     /// Pending 1-based line scroll target from Outline / Backlinks.
     pub scroll_to_line: Option<u32>,
+    /// Latest live editor cursor character index (`CCursor`).
+    pub cursor_char_idx: usize,
     /// Memoized syntax-highlighted `LayoutJob`.
     pub layout_cache: Option<EditorLayoutCache>,
 }
@@ -371,4 +377,26 @@ pub enum UiAction {
     CloseSplitPane,
     /// Move focus to the Primary or Secondary pane.
     FocusPane(FocusedPane),
+    /// Open the Visual Table Builder modal for a new or existing table.
+    OpenTableBuilder {
+        /// Target note ID.
+        note_id: NoteId,
+        /// Existing table to edit (or `None` to create a blank 3x3 table).
+        existing_table: Option<MarkdownTable>,
+        /// UTF-8 byte offset where a new table should be inserted.
+        insert_byte_offset: usize,
+    },
+    /// Apply a formatted GFM Markdown table edit or insertion into a note buffer.
+    ApplyTableEdit {
+        /// Target note ID.
+        note_id: NoteId,
+        /// Formatted GFM Markdown table string.
+        formatted_markdown: String,
+        /// Existing byte range to replace (if editing), or `None` for insertion.
+        replace_byte_range: Option<Range<usize>>,
+        /// UTF-8 byte offset for insertion when `replace_byte_range` is `None`.
+        insert_byte_offset: usize,
+    },
+    /// Open the Multi-Agent MCP Server Setup modal.
+    OpenMcpConfig,
 }

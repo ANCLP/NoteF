@@ -8,7 +8,10 @@ use egui::{
     RichText, ScrollArea, Stroke, TextEdit, Ui,
 };
 use notef_core::index::fnv1a_64;
-use notef_core::{extract_notef_query_blocks, parse_markdown, QueryView};
+use notef_core::{
+    extract_notef_query_blocks, format_table, parse_markdown, parse_tables, table_at_line,
+    table_cell_navigation, ColumnAlign, MarkdownTable, QueryView,
+};
 
 use crate::theme::{
     ACCENT_ERROR, ACCENT_LINK, ACCENT_PRIMARY, ACCENT_TAG, ACCENT_WARN, BG_CANVAS, BG_ELEVATED,
@@ -65,6 +68,9 @@ pub fn render_editor_pane(
                     |ui| {
                         render_frontmatter_strip(ui, tab);
                         render_editor_mode_toolbar(ui, tab, actions);
+                        if !tab.reading_mode {
+                            render_contextual_table_bar(ui, tab, actions);
+                        }
                         ui.add_space(SPACE_MD);
 
                         if tab.reading_mode {
@@ -190,6 +196,33 @@ fn render_live_editor(
     content_width: f32,
     actions: &mut Vec<UiAction>,
 ) {
+    let editor_id = ui.make_persistent_id(("note_editor", tab.note_id.as_u32()));
+    let mut pending_tab_selection: Option<Range<usize>> = None;
+
+    if ui.ctx().memory(|m| m.has_focus(editor_id)) {
+        let loaded_char_idx = TextEdit::load_state(ui.ctx(), editor_id)
+            .and_then(|s| s.cursor.char_range())
+            .map_or(tab.cursor_char_idx, |r| r.primary.index.into());
+        let (tab_pressed, shift_held) = ui
+            .ctx()
+            .input(|i| (i.key_pressed(egui::Key::Tab), i.modifiers.shift));
+        if tab_pressed {
+            if let Some(nav) = table_cell_navigation(&tab.buffer, loaded_char_idx, !shift_held) {
+                ui.ctx().input_mut(|i| {
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Tab);
+                    i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab);
+                });
+                if let Some(updated) = nav.updated_markdown {
+                    tab.buffer = updated;
+                    tab.layout_cache = None;
+                    tab.dirty = fnv1a_64(tab.buffer.as_bytes()) != tab.saved_hash;
+                    refresh_tab_headings(tab);
+                }
+                pending_tab_selection = Some(nav.select_char_range);
+            }
+        }
+    }
+
     let vault_note_count = vault.notes.len();
     let hovered_link: Option<String> = None;
 
@@ -226,7 +259,7 @@ fn render_live_editor(
     };
 
     let output = TextEdit::multiline(&mut tab.buffer)
-        .id_source(("note_editor", tab.note_id.as_u32()))
+        .id(editor_id)
         .frame(Frame::NONE)
         .desired_width(content_width)
         .desired_rows(28)
@@ -234,7 +267,16 @@ fn render_live_editor(
         .layouter(&mut layouter)
         .show(ui);
 
-    if let Some(target_line) = tab.scroll_to_line.take() {
+    if let Some(sel_range) = pending_tab_selection {
+        let c_start = egui::text::CCursor::new(sel_range.start);
+        let c_end = egui::text::CCursor::new(sel_range.end);
+        let mut state = output.state.clone();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::two(c_start, c_end)));
+        state.store(ui.ctx(), output.response.id);
+        tab.cursor_char_idx = sel_range.end;
+    } else if let Some(target_line) = tab.scroll_to_line.take() {
         let byte_idx = line_to_byte_offset(&tab.buffer, target_line);
         let char_idx = tab.buffer[..byte_idx].chars().count();
         let ccursor = egui::text::CCursor::new(char_idx);
@@ -243,21 +285,15 @@ fn render_live_editor(
             .cursor
             .set_char_range(Some(egui::text::CCursorRange::one(ccursor)));
         state.store(ui.ctx(), output.response.id);
+        tab.cursor_char_idx = char_idx;
+    } else if let Some(range) = output.state.cursor.char_range() {
+        tab.cursor_char_idx = range.primary.index.into();
     }
 
     let current_hash = fnv1a_64(tab.buffer.as_bytes());
     tab.dirty = current_hash != tab.saved_hash;
     if output.response.changed() {
-        let parsed = parse_markdown(&tab.buffer);
-        tab.headings = parsed
-            .headings
-            .iter()
-            .map(|h| notef_core::OwnedHeading {
-                level: h.level,
-                text: h.text.to_string(),
-                line: h.line,
-            })
-            .collect();
+        refresh_tab_headings(tab);
     }
 
     // Ctrl+Click (or primary click with Cmd/Ctrl) on a [[wikilink]] navigates immediately.
@@ -326,15 +362,67 @@ fn render_live_editor(
     }
 }
 
+fn refresh_tab_headings(tab: &mut OpenTab) {
+    let parsed = parse_markdown(&tab.buffer);
+    tab.headings = parsed
+        .headings
+        .iter()
+        .map(|h| notef_core::OwnedHeading {
+            level: h.level,
+            text: h.text.to_string(),
+            line: h.line,
+        })
+        .collect();
+}
+
+fn char_idx_to_byte_offset(text: &str, char_idx: usize) -> usize {
+    text.char_indices()
+        .nth(char_idx)
+        .map_or(text.len(), |(b, _)| b)
+}
+
+fn byte_offset_to_line_1_based(text: &str, byte_offset: usize) -> u32 {
+    let mut end = byte_offset.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let newlines = text.as_bytes()[..end]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count();
+    (newlines as u32).saturating_add(1)
+}
+
 fn render_editor_mode_toolbar(ui: &mut Ui, tab: &OpenTab, actions: &mut Vec<UiAction>) {
     let has_query_blocks =
         tab.buffer.contains("notef-query") && !extract_notef_query_blocks(&tab.buffer).is_empty();
-    if !tab.reading_mode && !has_query_blocks {
-        return;
-    }
 
     ui.add_space(SPACE_XS);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
+        if !tab.reading_mode {
+            let table_btn = ui.add(
+                egui::Button::new(
+                    RichText::new("+ Table")
+                        .font(FontId::new(FONT_MONO_SIZE, FontFamily::Monospace))
+                        .color(TEXT_PRIMARY),
+                )
+                .fill(BG_ELEVATED)
+                .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
+                .corner_radius(RADIUS_FOUR),
+            );
+            if table_btn.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if table_btn.clicked() {
+                let insert_byte = char_idx_to_byte_offset(&tab.buffer, tab.cursor_char_idx);
+                actions.push(UiAction::OpenTableBuilder {
+                    note_id: tab.note_id,
+                    existing_table: None,
+                    insert_byte_offset: insert_byte,
+                });
+            }
+        }
+
         let label = if tab.reading_mode {
             "Switch to Edit (Ctrl+Shift+R)"
         } else {
@@ -361,6 +449,25 @@ fn render_editor_mode_toolbar(ui: &mut Ui, tab: &OpenTab, actions: &mut Vec<UiAc
             actions.push(UiAction::ToggleReadingMode);
         }
 
+        let mcp_btn = ui
+            .add(
+                egui::Button::new(
+                    RichText::new("MCP")
+                        .font(FontId::new(FONT_MONO_SIZE, FontFamily::Monospace))
+                        .color(ACCENT_TAG),
+                )
+                .fill(BG_ELEVATED)
+                .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
+                .corner_radius(RADIUS_FOUR),
+            )
+            .on_hover_text("Configure MCP Server for AI Agents");
+        if mcp_btn.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if mcp_btn.clicked() {
+            actions.push(UiAction::OpenMcpConfig);
+        }
+
         if !tab.reading_mode && has_query_blocks {
             ui.label(
                 RichText::new("Switch to Read (Ctrl+Shift+R) to preview live notef-query blocks")
@@ -371,9 +478,97 @@ fn render_editor_mode_toolbar(ui: &mut Ui, tab: &OpenTab, actions: &mut Vec<UiAc
     });
 }
 
+fn render_contextual_table_bar(ui: &mut Ui, tab: &OpenTab, actions: &mut Vec<UiAction>) {
+    let cursor_byte = char_idx_to_byte_offset(&tab.buffer, tab.cursor_char_idx);
+    let cursor_line = byte_offset_to_line_1_based(&tab.buffer, cursor_byte);
+    let Some(table) = table_at_line(&tab.buffer, cursor_line) else {
+        return;
+    };
+
+    ui.add_space(SPACE_XS);
+    Frame::new()
+        .fill(BG_PANEL)
+        .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
+        .corner_radius(RADIUS_FOUR)
+        .inner_margin(Margin::symmetric(SPACE_SM as i8, 4))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Table ({}×{})",
+                        table.headers.len(),
+                        table.rows.len()
+                    ))
+                    .font(FontId::new(FONT_MONO_SIZE, FontFamily::Monospace))
+                    .color(ACCENT_PRIMARY),
+                );
+
+                if ctx_bar_button(ui, "Edit Visually").clicked() {
+                    actions.push(UiAction::OpenTableBuilder {
+                        note_id: tab.note_id,
+                        existing_table: Some(table.clone()),
+                        insert_byte_offset: table.byte_range.start,
+                    });
+                }
+
+                if ctx_bar_button(ui, "Format Table").clicked() {
+                    actions.push(UiAction::ApplyTableEdit {
+                        note_id: tab.note_id,
+                        formatted_markdown: format_table(&table),
+                        replace_byte_range: Some(table.byte_range.clone()),
+                        insert_byte_offset: table.byte_range.start,
+                    });
+                }
+
+                if ctx_bar_button(ui, "+ Row").clicked() {
+                    let mut next = table.clone();
+                    next.rows.push(vec![String::new(); next.headers.len()]);
+                    actions.push(UiAction::ApplyTableEdit {
+                        note_id: tab.note_id,
+                        formatted_markdown: format_table(&next),
+                        replace_byte_range: Some(table.byte_range.clone()),
+                        insert_byte_offset: table.byte_range.start,
+                    });
+                }
+
+                if ctx_bar_button(ui, "+ Col").clicked() {
+                    let mut next = table.clone();
+                    next.headers.push(format!("Col {}", next.headers.len() + 1));
+                    next.alignments.push(ColumnAlign::None);
+                    for row in &mut next.rows {
+                        row.push(String::new());
+                    }
+                    actions.push(UiAction::ApplyTableEdit {
+                        note_id: tab.note_id,
+                        formatted_markdown: format_table(&next),
+                        replace_byte_range: Some(table.byte_range.clone()),
+                        insert_byte_offset: table.byte_range.start,
+                    });
+                }
+            });
+        });
+}
+
+fn ctx_bar_button(ui: &mut Ui, label: &str) -> egui::Response {
+    let resp = ui.add(
+        egui::Button::new(
+            RichText::new(label)
+                .font(FontId::new(FONT_MONO_SIZE, FontFamily::Monospace))
+                .color(TEXT_PRIMARY),
+        )
+        .fill(BG_ELEVATED)
+        .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
+        .corner_radius(RADIUS_FOUR),
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    resp
+}
+
 fn render_reading_view(
     ui: &mut Ui,
-    tab: &OpenTab,
+    tab: &mut OpenTab,
     vault: &VaultSnapshot,
     actions: &mut Vec<UiAction>,
 ) {
@@ -382,83 +577,531 @@ fn render_reading_view(
     let body_start = parsed.frontmatter.as_ref().map_or(0, |fm| fm.span.end);
     let body = text.get(body_start..).unwrap_or(text);
 
-    let mut active_fence: Option<(u8, usize, String)> = None;
-    let mut code_buf = String::new();
     let mut query_block_idx = 0usize;
+    let mut checkbox_toggles = Vec::new();
+    render_reading_blocks(
+        ui,
+        body,
+        Some(body_start),
+        &tab.query_blocks,
+        &mut query_block_idx,
+        &mut checkbox_toggles,
+        vault,
+        actions,
+    );
 
-    for line in body.lines() {
-        let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
-        let trimmed = if leading_spaces <= 3 {
-            &line[leading_spaces..]
+    if !checkbox_toggles.is_empty() {
+        let mut changed = false;
+        for offset in checkbox_toggles {
+            if toggle_checkbox_at_offset(&mut tab.buffer, offset) {
+                changed = true;
+            }
+        }
+        if changed {
+            tab.dirty = fnv1a_64(tab.buffer.as_bytes()) != tab.saved_hash;
+            tab.layout_cache = None;
+        }
+    }
+}
+
+struct BodyLine<'a> {
+    clean: &'a str,
+    abs_start: usize,
+    line_1_based: u32,
+}
+
+fn split_body_lines(body: &str) -> Vec<BodyLine<'_>> {
+    let mut lines = Vec::new();
+    let mut pos = 0usize;
+    let mut line_1_based = 1u32;
+    while pos < body.len() {
+        let rest = &body[pos..];
+        let (raw_end, next_pos) = match rest.find('\n') {
+            Some(rel) => (pos + rel, pos + rel + 1),
+            None => (body.len(), body.len()),
+        };
+        let clean_end = if raw_end > pos && body.as_bytes()[raw_end - 1] == b'\r' {
+            raw_end - 1
         } else {
-            line.trim_start()
+            raw_end
+        };
+        lines.push(BodyLine {
+            clean: &body[pos..clean_end],
+            abs_start: pos,
+            line_1_based,
+        });
+        pos = next_pos;
+        line_1_based = line_1_based.saturating_add(1);
+    }
+    lines
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_reading_blocks(
+    ui: &mut Ui,
+    body: &str,
+    checkbox_base_offset: Option<usize>,
+    query_blocks: &[EvaluatedQueryBlock],
+    query_block_idx: &mut usize,
+    checkbox_toggles: &mut Vec<usize>,
+    vault: &VaultSnapshot,
+    actions: &mut Vec<UiAction>,
+) {
+    let lines = split_body_lines(body);
+    let tables = parse_tables(body);
+    let mut table_idx = 0usize;
+    let mut i = 0usize;
+
+    while i < lines.len() {
+        let line = &lines[i];
+        let leading_spaces = line.clean.bytes().take_while(|&b| b == b' ').count();
+        let trimmed = if leading_spaces <= 3 {
+            &line.clean[leading_spaces..]
+        } else {
+            line.clean.trim_start()
         };
 
-        if let Some((fc, flen, ref code_lang)) = active_fence {
-            if leading_spaces <= 3 && is_closing_fence_line(trimmed, fc, flen) {
+        // 1. Fenced code block
+        if leading_spaces <= 3 {
+            if let Some((fc, flen, info)) = parse_fence_open_line(trimmed) {
+                let code_lang = info.to_string();
+                let mut code_buf = String::new();
+                i += 1;
+                while i < lines.len() {
+                    let cur = &lines[i];
+                    let cur_lead = cur.clean.bytes().take_while(|&b| b == b' ').count();
+                    let cur_trim = if cur_lead <= 3 {
+                        &cur.clean[cur_lead..]
+                    } else {
+                        cur.clean.trim_start()
+                    };
+                    if cur_lead <= 3 && is_closing_fence_line(cur_trim, fc, flen) {
+                        i += 1;
+                        break;
+                    }
+                    if !code_buf.is_empty() {
+                        code_buf.push('\n');
+                    }
+                    code_buf.push_str(cur.clean);
+                    i += 1;
+                }
                 if code_lang == "notef-query" {
-                    if let Some(block) = tab.query_blocks.get(query_block_idx) {
+                    if let Some(block) = query_blocks.get(*query_block_idx) {
                         render_query_card(ui, block, actions);
                     } else {
                         render_pending_query_card(ui, code_buf.trim());
                     }
-                    query_block_idx += 1;
+                    *query_block_idx += 1;
                 } else {
-                    render_code_card(ui, code_lang, &code_buf);
+                    render_code_card(ui, &code_lang, &code_buf);
                 }
                 ui.add_space(SPACE_SM);
-                active_fence = None;
-                code_buf.clear();
-            } else {
-                if !code_buf.is_empty() {
-                    code_buf.push('\n');
-                }
-                code_buf.push_str(line);
-            }
-            continue;
-        }
-
-        if leading_spaces <= 3 {
-            if let Some((fc, flen, info)) = parse_fence_open_line(trimmed) {
-                active_fence = Some((fc, flen, info.to_string()));
-                code_buf.clear();
                 continue;
             }
         }
 
-        if let Some((level, heading_text)) = parse_heading_line(trimmed) {
+        // 2. Blank line
+        if line.clean.trim().is_empty() {
             ui.add_space(SPACE_SM);
-            let size = heading_font_size(level);
-            ui.horizontal_wrapped(|ui| {
-                let hashes = "#".repeat(level as usize);
-                ui.label(
-                    RichText::new(hashes)
-                        .font(FontId::new(size * 0.8, FontFamily::Monospace))
-                        .color(TEXT_MUTED),
-                );
-                ui.label(
-                    RichText::new(heading_text)
-                        .font(FontId::new(size, FontFamily::Proportional))
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                );
-            });
+            i += 1;
+            continue;
+        }
+
+        // 3. GFM Table
+        while table_idx < tables.len() && tables[table_idx].end_line < line.line_1_based {
+            table_idx += 1;
+        }
+        if let Some(table) = tables
+            .get(table_idx)
+            .filter(|t| t.start_line == line.line_1_based)
+        {
+            render_reading_table(ui, table, table_idx, vault, actions);
+            ui.add_space(SPACE_SM);
+            i = (table.end_line as usize).max(i + 1);
+            table_idx += 1;
+            continue;
+        }
+
+        // 4. Horizontal rule
+        if leading_spaces <= 3 && is_reading_hr(trimmed) {
+            ui.add_space(SPACE_SM);
+            let rect = ui.available_rect_before_wrap();
+            let y = rect.top() + 2.0;
+            ui.painter()
+                .hline(rect.x_range(), y, Stroke::new(1.0, BORDER_HAIRLINE));
+            ui.add_space(SPACE_SM + 4.0);
+            i += 1;
+            continue;
+        }
+
+        // 5. ATX Heading
+        if leading_spaces <= 3 {
+            if let Some((level, heading_text)) = parse_heading_line(trimmed) {
+                ui.add_space(SPACE_SM);
+                let size = reading_heading_font_size(level);
+                render_inline_segments_flow(ui, heading_text, size, true, false, vault, actions);
+                if level == 1 {
+                    ui.add_space(2.0);
+                    let rect = ui.available_rect_before_wrap();
+                    ui.painter().hline(
+                        rect.x_range(),
+                        rect.top(),
+                        Stroke::new(1.0, BORDER_HAIRLINE),
+                    );
+                    ui.add_space(SPACE_XS);
+                }
+                ui.add_space(SPACE_XS);
+                i += 1;
+                continue;
+            }
+        }
+
+        // 6. Blockquote
+        if leading_spaces <= 3 && trimmed.starts_with('>') {
+            let mut quote_lines = Vec::new();
+            while i < lines.len() {
+                let t = lines[i].clean.trim_start();
+                if let Some(rest) = t.strip_prefix('>') {
+                    quote_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let inner_text = quote_lines.join("\n");
+            let card_resp = Frame::new()
+                .fill(BG_PANEL)
+                .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
+                .corner_radius(RADIUS_FOUR)
+                .inner_margin(Margin {
+                    left: (SPACE_MD as i8) + 4,
+                    right: SPACE_MD as i8,
+                    top: SPACE_SM as i8,
+                    bottom: SPACE_SM as i8,
+                })
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    render_reading_blocks(
+                        ui,
+                        &inner_text,
+                        None,
+                        query_blocks,
+                        query_block_idx,
+                        checkbox_toggles,
+                        vault,
+                        actions,
+                    );
+                });
+            let r = card_resp.response.rect;
+            let bar = egui::Rect::from_min_max(r.min, egui::pos2(r.left() + 3.0, r.bottom()));
+            ui.painter().rect_filled(bar, 0.0, ACCENT_PRIMARY);
+            ui.add_space(SPACE_SM);
+            continue;
+        }
+
+        // 7. Lists & Interactive Task Checkboxes
+        if parse_reading_list_item(line.clean).is_some() {
+            while i < lines.len() {
+                let cur = &lines[i];
+                let Some(item) = parse_reading_list_item(cur.clean) else {
+                    break;
+                };
+                let indent_px = (item.depth as f32) * 18.0;
+                ui.horizontal_top(|ui| {
+                    if indent_px > 0.0 {
+                        ui.add_space(indent_px);
+                    }
+                    if let Some((checked, bracket_rel)) = item.task {
+                        let mut is_checked = checked;
+                        let resp = ui.add(egui::Checkbox::without_text(&mut is_checked));
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        if resp.changed() {
+                            if let Some(base) = checkbox_base_offset {
+                                checkbox_toggles.push(base + cur.abs_start + bracket_rel);
+                            }
+                        }
+                        render_inline_segments_flow(
+                            ui,
+                            item.text,
+                            FONT_BODY_SIZE,
+                            false,
+                            checked,
+                            vault,
+                            actions,
+                        );
+                    } else {
+                        let marker = match item.ordered_marker {
+                            Some(num) => format!("{num}."),
+                            None => match item.depth % 3 {
+                                0 => "\u{2022}".to_string(),
+                                1 => "\u{25e6}".to_string(),
+                                _ => "\u{25aa}".to_string(),
+                            },
+                        };
+                        ui.label(
+                            RichText::new(marker)
+                                .font(FontId::new(FONT_BODY_SIZE, FontFamily::Monospace))
+                                .color(TEXT_SECONDARY),
+                        );
+                        render_inline_segments_flow(
+                            ui,
+                            item.text,
+                            FONT_BODY_SIZE,
+                            false,
+                            false,
+                            vault,
+                            actions,
+                        );
+                    }
+                });
+                i += 1;
+            }
             ui.add_space(SPACE_XS);
             continue;
         }
 
-        if line.trim().is_empty() {
-            ui.add_space(SPACE_SM);
-            continue;
-        }
+        // 8. Paragraph accumulation
+        let mut para = Vec::new();
+        while i < lines.len() {
+            let cur = &lines[i];
+            let lead = cur.clean.bytes().take_while(|&b| b == b' ').count();
+            let t = if lead <= 3 {
+                &cur.clean[lead..]
+            } else {
+                cur.clean.trim_start()
+            };
+            let table_starts_here = tables[table_idx..]
+                .iter()
+                .find(|tbl| tbl.end_line >= cur.line_1_based)
+                .is_some_and(|tbl| tbl.start_line == cur.line_1_based);
 
-        render_rich_prose_line(ui, line, vault, actions);
+            if cur.clean.trim().is_empty()
+                || (lead <= 3 && parse_fence_open_line(t).is_some())
+                || table_starts_here
+                || (lead <= 3 && is_reading_hr(t))
+                || (lead <= 3 && parse_heading_line(t).is_some())
+                || (lead <= 3 && t.starts_with('>'))
+                || parse_reading_list_item(cur.clean).is_some()
+            {
+                break;
+            }
+            para.push(cur.clean.trim());
+            i += 1;
+        }
+        if !para.is_empty() {
+            let joined = para.join(" ");
+            render_inline_segments_flow(ui, &joined, FONT_BODY_SIZE, false, false, vault, actions);
+            ui.add_space(SPACE_XS);
+        }
+    }
+}
+
+fn render_reading_table(
+    ui: &mut Ui,
+    table: &MarkdownTable,
+    table_idx: usize,
+    vault: &VaultSnapshot,
+    actions: &mut Vec<UiAction>,
+) {
+    let col_count = table.headers.len();
+    if col_count == 0 {
+        return;
     }
 
-    if let Some((_, _, code_lang)) = active_fence {
-        if !code_buf.is_empty() {
-            render_code_card(ui, &code_lang, &code_buf);
+    Frame::new()
+        .fill(BG_PANEL)
+        .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
+        .corner_radius(RADIUS_FOUR)
+        .inner_margin(Margin::same(SPACE_SM as i8))
+        .show(ui, |ui| {
+            Grid::new(("reading_gfm_table", table.start_line, table_idx))
+                .num_columns(col_count)
+                .striped(true)
+                .spacing([SPACE_LG, SPACE_SM])
+                .show(ui, |ui| {
+                    for (c, header) in table.headers.iter().enumerate() {
+                        let align = table
+                            .alignments
+                            .get(c)
+                            .copied()
+                            .unwrap_or(ColumnAlign::None);
+                        render_aligned_table_cell(
+                            ui,
+                            header,
+                            align,
+                            FONT_CHROME_SIZE,
+                            true,
+                            vault,
+                            actions,
+                        );
+                    }
+                    ui.end_row();
+
+                    for row in &table.rows {
+                        for (c, cell) in row.iter().enumerate() {
+                            let align = table
+                                .alignments
+                                .get(c)
+                                .copied()
+                                .unwrap_or(ColumnAlign::None);
+                            render_aligned_table_cell(
+                                ui,
+                                cell,
+                                align,
+                                FONT_CHROME_SIZE,
+                                false,
+                                vault,
+                                actions,
+                            );
+                        }
+                        ui.end_row();
+                    }
+                });
+        });
+}
+
+fn render_aligned_table_cell(
+    ui: &mut Ui,
+    cell: &str,
+    align: ColumnAlign,
+    font_size: f32,
+    bold: bool,
+    vault: &VaultSnapshot,
+    actions: &mut Vec<UiAction>,
+) {
+    let layout = match align {
+        ColumnAlign::Center => Layout::left_to_right(Align::Center).with_main_align(Align::Center),
+        ColumnAlign::Right => Layout::right_to_left(Align::Center),
+        ColumnAlign::Left | ColumnAlign::None => Layout::left_to_right(Align::Center),
+    };
+    ui.with_layout(layout, |ui| {
+        if align == ColumnAlign::Right {
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                render_inline_segments_flow(ui, cell, font_size, bold, false, vault, actions);
+            });
+        } else {
+            render_inline_segments_flow(ui, cell, font_size, bold, false, vault, actions);
         }
+    });
+}
+
+struct ParsedListItem<'a> {
+    depth: usize,
+    ordered_marker: Option<&'a str>,
+    task: Option<(bool, usize)>,
+    text: &'a str,
+}
+
+fn parse_reading_list_item(line: &str) -> Option<ParsedListItem<'_>> {
+    let lead_spaces = line
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
+    let depth = (lead_spaces / 2).min(4);
+    let after = &line[lead_spaces..];
+
+    let (ordered_marker, rest, rest_start) = if let Some(r) = after
+        .strip_prefix("- ")
+        .or_else(|| after.strip_prefix("* "))
+        .or_else(|| after.strip_prefix("+ "))
+    {
+        (None, r, lead_spaces + 2)
+    } else {
+        let digits = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits == 0 || digits > 9 {
+            return None;
+        }
+        let tail = &after[digits..];
+        let r = tail
+            .strip_prefix(". ")
+            .or_else(|| tail.strip_prefix(") "))?;
+        (Some(&after[..digits]), r, lead_spaces + digits + 2)
+    };
+
+    if let Some(after_task) = rest.strip_prefix("[ ] ") {
+        return Some(ParsedListItem {
+            depth,
+            ordered_marker,
+            task: Some((false, rest_start)),
+            text: after_task,
+        });
+    }
+    if let Some(after_task) = rest
+        .strip_prefix("[x] ")
+        .or_else(|| rest.strip_prefix("[X] "))
+    {
+        return Some(ParsedListItem {
+            depth,
+            ordered_marker,
+            task: Some((true, rest_start)),
+            text: after_task,
+        });
+    }
+
+    Some(ParsedListItem {
+        depth,
+        ordered_marker,
+        task: None,
+        text: rest,
+    })
+}
+
+/// Toggles a GFM task checkbox (`[ ]` <-> `[x]` / `[X]`) at `bracket_byte_offset` in `markdown`.
+///
+/// Validates UTF-8 char boundaries and bracket contents before mutating; returns `true` if toggled.
+pub fn toggle_checkbox_at_offset(markdown: &mut String, bracket_byte_offset: usize) -> bool {
+    let Some(end) = bracket_byte_offset.checked_add(3) else {
+        return false;
+    };
+    if end > markdown.len()
+        || !markdown.is_char_boundary(bracket_byte_offset)
+        || !markdown.is_char_boundary(end)
+    {
+        return false;
+    }
+    match &markdown[bracket_byte_offset..end] {
+        "[ ]" => {
+            markdown.replace_range(bracket_byte_offset..end, "[x]");
+            true
+        }
+        "[x]" | "[X]" => {
+            markdown.replace_range(bracket_byte_offset..end, "[ ]");
+            true
+        }
+        _ => false,
+    }
+}
+
+fn is_reading_hr(trimmed: &str) -> bool {
+    let mut marker: Option<u8> = None;
+    let mut count = 0usize;
+    for &b in trimmed.as_bytes() {
+        if b == b' ' || b == b'\t' {
+            continue;
+        }
+        if !matches!(b, b'-' | b'*' | b'_') {
+            return false;
+        }
+        match marker {
+            Some(m) if m != b => return false,
+            None => marker = Some(b),
+            _ => {}
+        }
+        count += 1;
+    }
+    count >= 3
+}
+
+fn reading_heading_font_size(level: u8) -> f32 {
+    match level {
+        1 => FONT_H1_SIZE,
+        2 => FONT_H2_SIZE,
+        3 => 17.5,
+        4 => 16.0,
+        5 => 15.0,
+        _ => 14.0,
     }
 }
 
@@ -825,19 +1468,38 @@ fn render_code_card(ui: &mut Ui, lang: &str, code: &str) {
         .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
         .corner_radius(RADIUS_FOUR)
         .show(ui, |ui| {
-            if !lang.is_empty() {
-                Frame::new()
-                    .fill(BG_ELEVATED)
-                    .inner_margin(Margin::symmetric(SPACE_MD as i8, 4))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
+            Frame::new()
+                .fill(BG_ELEVATED)
+                .inner_margin(Margin::symmetric(SPACE_MD as i8, 4))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let lang_label = if lang.is_empty() { "code" } else { lang };
                         ui.label(
-                            RichText::new(lang)
+                            RichText::new(lang_label)
                                 .font(FontId::new(FONT_MONO_SIZE, FontFamily::Monospace))
                                 .color(TEXT_MUTED),
                         );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let copy_btn = ui.add(
+                                egui::Button::new(
+                                    RichText::new("Copy")
+                                        .font(FontId::new(FONT_MONO_SIZE, FontFamily::Monospace))
+                                        .color(TEXT_SECONDARY),
+                                )
+                                .fill(BG_PANEL)
+                                .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
+                                .corner_radius(RADIUS_FOUR),
+                            );
+                            if copy_btn.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            if copy_btn.clicked() {
+                                ui.ctx().copy_text(code.to_string());
+                            }
+                        });
                     });
-            }
+                });
             Frame::new()
                 .inner_margin(Margin::same(SPACE_MD as i8))
                 .show(ui, |ui| {
@@ -851,59 +1513,432 @@ fn render_code_card(ui: &mut Ui, lang: &str, code: &str) {
         });
 }
 
-fn render_rich_prose_line(
+/// Parsed inline Markdown segment for Reading View and unit-testable inline formatting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InlineSegment<'a> {
+    /// Plain text slice.
+    Text(&'a str),
+    /// Bold (`**...**` or `__...__`) inner text.
+    Bold(&'a str),
+    /// Italic (`*...*` or `_..._`) inner text.
+    Italic(&'a str),
+    /// Bold + Italic (`***...***` or `___...___`) inner text.
+    BoldItalic(&'a str),
+    /// Strikethrough (`~~...~~`) inner text.
+    Strikethrough(&'a str),
+    /// Inline code span (`` `...` ``) inner text.
+    Code(&'a str),
+    /// Standard Markdown link `[label](url)`.
+    Link {
+        /// Display label.
+        label: &'a str,
+        /// Target URL.
+        url: &'a str,
+    },
+    /// Wikilink `[[target#heading|alias]]` or embed `![[...]]`.
+    WikiLink {
+        /// Target note path/stem.
+        target: &'a str,
+        /// Display text.
+        display: String,
+        /// Whether this is an embed (`![[...]]`).
+        is_embed: bool,
+    },
+    /// Inline `#tag` without leading `#`.
+    Tag(&'a str),
+}
+
+fn push_text_slice<'a>(out: &mut Vec<InlineSegment<'a>>, input: &'a str, start: usize, end: usize) {
+    if end > start {
+        out.push(InlineSegment::Text(&input[start..end]));
+    }
+}
+
+/// Parses inline Markdown formatting, links, wikilinks, tags, code spans, and backslash escapes
+/// into pure-Rust [`InlineSegment`] values without UI dependencies.
+#[must_use]
+pub fn parse_inline_segments(input: &str) -> Vec<InlineSegment<'_>> {
+    let mut out = Vec::new();
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    let mut text_start = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b >= 0x80 {
+            i += input[i..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+
+        // Backslash escape
+        if b == b'\\' && i + 1 < bytes.len() {
+            if input[i..].starts_with("\\![[") {
+                push_text_slice(&mut out, input, text_start, i);
+                out.push(InlineSegment::Text(&input[i + 1..i + 4]));
+                i += 4;
+                text_start = i;
+                continue;
+            }
+            if input[i..].starts_with("\\[[") {
+                push_text_slice(&mut out, input, text_start, i);
+                out.push(InlineSegment::Text(&input[i + 1..i + 3]));
+                i += 3;
+                text_start = i;
+                continue;
+            }
+            if let Some(ch) = input[i + 1..].chars().next() {
+                if !ch.is_ascii_alphanumeric() {
+                    push_text_slice(&mut out, input, text_start, i);
+                    let end = i + 1 + ch.len_utf8();
+                    out.push(InlineSegment::Text(&input[i + 1..end]));
+                    i = end;
+                    text_start = i;
+                    continue;
+                }
+            }
+        }
+
+        // Inline code span
+        if b == b'`' {
+            let tick_len = bytes[i..].iter().take_while(|&&c| c == b'`').count();
+            if let Some(close_end) = find_inline_close(bytes, i + tick_len, tick_len) {
+                push_text_slice(&mut out, input, text_start, i);
+                let inner = input[i + tick_len..close_end - tick_len].trim();
+                out.push(InlineSegment::Code(inner));
+                i = close_end;
+                text_start = i;
+                continue;
+            }
+            i += tick_len;
+            continue;
+        }
+
+        // Wikilink or Embed: ![[...]] or [[...]]
+        let is_embed = input[i..].starts_with("![[");
+        if is_embed || input[i..].starts_with("[[") {
+            let prefix_len = if is_embed { 3 } else { 2 };
+            if let Some(close_rel) = input[i + prefix_len..].find("]]") {
+                let inner = &input[i + prefix_len..i + prefix_len + close_rel];
+                if !inner.contains('\n') && !inner.contains("[[") {
+                    if let Some((target, display)) = parse_wikilink_display(inner) {
+                        push_text_slice(&mut out, input, text_start, i);
+                        out.push(InlineSegment::WikiLink {
+                            target,
+                            display,
+                            is_embed,
+                        });
+                        i = i + prefix_len + close_rel + 2;
+                        text_start = i;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Standard Markdown link: [label](url)
+        if b == b'[' {
+            if let Some((label, url, end_rel)) = parse_inline_md_link(&input[i + 1..]) {
+                push_text_slice(&mut out, input, text_start, i);
+                out.push(InlineSegment::Link { label, url });
+                i += 1 + end_rel;
+                text_start = i;
+                continue;
+            }
+        }
+
+        // Bold + Italic ***...*** or ___...___
+        if input[i..].starts_with("***") || input[i..].starts_with("___") {
+            let delim = &input[i..i + 3];
+            if let Some(end_rel) = find_inline_delim(&input[i + 3..], delim) {
+                push_text_slice(&mut out, input, text_start, i);
+                out.push(InlineSegment::BoldItalic(&input[i + 3..i + 3 + end_rel]));
+                i = i + 3 + end_rel + 3;
+                text_start = i;
+                continue;
+            }
+        }
+
+        // Bold **...** or __...__
+        if input[i..].starts_with("**") || input[i..].starts_with("__") {
+            let delim = &input[i..i + 2];
+            if let Some(end_rel) = find_inline_delim(&input[i + 2..], delim) {
+                push_text_slice(&mut out, input, text_start, i);
+                out.push(InlineSegment::Bold(&input[i + 2..i + 2 + end_rel]));
+                i = i + 2 + end_rel + 2;
+                text_start = i;
+                continue;
+            }
+        }
+
+        // Strikethrough ~~...~~
+        if input[i..].starts_with("~~") {
+            if let Some(end_rel) = find_inline_delim(&input[i + 2..], "~~") {
+                push_text_slice(&mut out, input, text_start, i);
+                out.push(InlineSegment::Strikethrough(&input[i + 2..i + 2 + end_rel]));
+                i = i + 2 + end_rel + 2;
+                text_start = i;
+                continue;
+            }
+        }
+
+        // Italic *...* or _..._
+        if b == b'*' || (b == b'_' && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())) {
+            let delim_ch = if b == b'*' { '*' } else { '_' };
+            if !input[i + 1..].starts_with([' ', '\t', delim_ch]) {
+                if let Some(end_rel) = find_inline_single_delim(&input[i + 1..], b) {
+                    push_text_slice(&mut out, input, text_start, i);
+                    out.push(InlineSegment::Italic(&input[i + 1..i + 1 + end_rel]));
+                    i = i + 1 + end_rel + 1;
+                    text_start = i;
+                    continue;
+                }
+            }
+        }
+
+        // Inline #tag
+        if b == b'#'
+            && (i == 0
+                || bytes[i - 1].is_ascii_whitespace()
+                || matches!(bytes[i - 1], b'(' | b'[' | b',' | b';'))
+        {
+            let body_start = i + 1;
+            let body_len = bytes[body_start..]
+                .iter()
+                .take_while(|&&c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'/'))
+                .count();
+            let body = input[body_start..body_start + body_len].trim_end_matches('/');
+            if !body.is_empty()
+                && !body.starts_with('/')
+                && !body.chars().all(|c| c.is_ascii_digit())
+            {
+                push_text_slice(&mut out, input, text_start, i);
+                out.push(InlineSegment::Tag(body));
+                i = body_start + body.len();
+                text_start = i;
+                continue;
+            }
+        }
+
+        i += 1;
+    }
+
+    push_text_slice(&mut out, input, text_start, input.len());
+    out
+}
+
+fn parse_wikilink_display(inner: &str) -> Option<(&str, String)> {
+    if inner.trim().is_empty() {
+        return None;
+    }
+    let (target_part, alias_part) = match inner.split_once('|') {
+        Some((t, a)) => (t.trim(), Some(a.trim())),
+        None => (inner.trim(), None),
+    };
+    let (target, heading) = match target_part.split_once('#') {
+        Some((t, h)) => (t.trim(), Some(h.trim())),
+        None => (target_part, None),
+    };
+    if target.is_empty() && heading.is_none_or(str::is_empty) {
+        return None;
+    }
+    let display = if let Some(alias) = alias_part.filter(|a| !a.is_empty()) {
+        alias.to_string()
+    } else if target.is_empty() {
+        heading.unwrap_or("section").to_string()
+    } else if let Some(h) = heading.filter(|h| !h.is_empty()) {
+        format!("{target}#{h}")
+    } else {
+        target.to_string()
+    };
+    Some((target, display))
+}
+
+fn parse_inline_md_link(after_open: &str) -> Option<(&str, &str, usize)> {
+    let close_bracket = after_open.find("](")?;
+    let label = &after_open[..close_bracket];
+    if label.contains('\n') {
+        return None;
+    }
+    let url_start = close_bracket + 2;
+    let rest = &after_open[url_start..];
+    let mut depth = 0usize;
+    for (idx, ch) in rest.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                if depth == 0 {
+                    let url = rest[..idx].trim();
+                    return Some((label, url, url_start + idx + 1));
+                }
+                depth -= 1;
+            }
+            '\n' => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn find_inline_delim(haystack: &str, delim: &str) -> Option<usize> {
+    let pos = haystack.find(delim)?;
+    if pos == 0 {
+        None
+    } else {
+        Some(pos)
+    }
+}
+
+fn find_inline_single_delim(haystack: &str, delim: u8) -> Option<usize> {
+    let bytes = haystack.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == delim && idx > 0 && !bytes[idx - 1].is_ascii_whitespace() {
+            if delim == b'_' && idx + 1 < bytes.len() && bytes[idx + 1].is_ascii_alphanumeric() {
+                continue;
+            }
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn is_safe_external_url(raw: &str) -> bool {
+    let compact: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_ascii_control() && !c.is_ascii_whitespace())
+        .collect();
+    let lower = compact.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
+}
+
+fn render_inline_segments_flow(
     ui: &mut Ui,
     line: &str,
+    font_size: f32,
+    force_bold: bool,
+    strike_checked_task: bool,
     vault: &VaultSnapshot,
     actions: &mut Vec<UiAction>,
 ) {
-    let parsed = parse_markdown(line);
-    if parsed.wikilinks.is_empty() && parsed.tags.is_empty() {
-        ui.label(
-            RichText::new(line)
-                .font(FontId::new(FONT_BODY_SIZE, FontFamily::Proportional))
-                .color(TEXT_PRIMARY),
-        );
+    let segments = parse_inline_segments(line);
+    if segments.is_empty() {
+        ui.label("");
         return;
     }
 
-    let mut spans: Vec<(Range<usize>, bool, String)> = Vec::new();
-    for wl in &parsed.wikilinks {
-        if is_valid_utf8_range(line, &wl.span) {
-            spans.push((wl.span.clone(), true, wl.target.to_string()));
-        }
-    }
-    for tag in &parsed.tags {
-        if is_valid_utf8_range(line, &tag.span) {
-            spans.push((tag.span.clone(), false, tag.name.to_string()));
-        }
-    }
-    spans.sort_by_key(|(r, _, _)| r.start);
+    let base_color = if strike_checked_task {
+        TEXT_MUTED
+    } else {
+        TEXT_PRIMARY
+    };
 
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        let mut cursor = 0usize;
-        for (range, is_link, payload) in spans {
-            if range.start < cursor {
-                continue;
-            }
-            if range.start > cursor {
-                if let Some(plain) = line.get(cursor..range.start) {
+        for seg in segments {
+            match seg {
+                InlineSegment::Text(t) => {
+                    let mut rt = RichText::new(t)
+                        .font(FontId::new(font_size, FontFamily::Proportional))
+                        .color(base_color);
+                    if force_bold {
+                        rt = rt.strong();
+                    }
+                    if strike_checked_task {
+                        rt = rt.strikethrough();
+                    }
+                    ui.label(rt);
+                }
+                InlineSegment::Bold(t) => {
+                    let mut rt = RichText::new(t)
+                        .font(FontId::new(font_size, FontFamily::Proportional))
+                        .strong()
+                        .color(base_color);
+                    if strike_checked_task {
+                        rt = rt.strikethrough();
+                    }
+                    ui.label(rt);
+                }
+                InlineSegment::Italic(t) => {
+                    let mut rt = RichText::new(t)
+                        .font(FontId::new(font_size, FontFamily::Proportional))
+                        .italics()
+                        .color(base_color);
+                    if force_bold {
+                        rt = rt.strong();
+                    }
+                    if strike_checked_task {
+                        rt = rt.strikethrough();
+                    }
+                    ui.label(rt);
+                }
+                InlineSegment::BoldItalic(t) => {
+                    let mut rt = RichText::new(t)
+                        .font(FontId::new(font_size, FontFamily::Proportional))
+                        .strong()
+                        .italics()
+                        .color(base_color);
+                    if strike_checked_task {
+                        rt = rt.strikethrough();
+                    }
+                    ui.label(rt);
+                }
+                InlineSegment::Strikethrough(t) => {
                     ui.label(
-                        RichText::new(plain)
-                            .font(FontId::new(FONT_BODY_SIZE, FontFamily::Proportional))
-                            .color(TEXT_PRIMARY),
+                        RichText::new(t)
+                            .font(FontId::new(font_size, FontFamily::Proportional))
+                            .strikethrough()
+                            .color(TEXT_MUTED),
                     );
                 }
-            }
-            if let Some(slice) = line.get(range.clone()) {
-                if is_link {
-                    let resolved = payload.is_empty() || vault.resolve_target(&payload).is_some();
+                InlineSegment::Code(t) => {
+                    Frame::new()
+                        .fill(BG_ELEVATED)
+                        .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
+                        .corner_radius(RADIUS_FOUR)
+                        .inner_margin(Margin::symmetric(4, 1))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(t)
+                                    .font(FontId::new(
+                                        (font_size - 2.0).max(FONT_MONO_SIZE),
+                                        FontFamily::Monospace,
+                                    ))
+                                    .color(Color32::from_rgb(0xC0, 0xC1, 0xFF)),
+                            );
+                        });
+                }
+                InlineSegment::Link { label, url } => {
+                    let resp = ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(label)
+                                    .font(FontId::new(font_size, FontFamily::Proportional))
+                                    .color(ACCENT_LINK)
+                                    .underline(),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE)
+                            .frame(false),
+                        )
+                        .on_hover_text(url);
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    if resp.clicked() && is_safe_external_url(url) {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                    }
+                }
+                InlineSegment::WikiLink {
+                    target,
+                    display,
+                    is_embed: _,
+                } => {
+                    let resolved = target.is_empty() || vault.resolve_target(target).is_some();
                     let color = if resolved { ACCENT_LINK } else { ACCENT_WARN };
                     let resp = ui.add(
                         egui::Button::new(
-                            RichText::new(slice)
-                                .font(FontId::new(FONT_BODY_SIZE, FontFamily::Proportional))
+                            RichText::new(display)
+                                .font(FontId::new(font_size, FontFamily::Proportional))
                                 .color(color)
                                 .underline(),
                         )
@@ -914,36 +1949,27 @@ fn render_rich_prose_line(
                     if resp.hovered() {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                     }
-                    if resp.clicked() && !payload.is_empty() {
+                    if resp.clicked() && !target.is_empty() {
                         actions.push(UiAction::OpenOrCreateTarget {
-                            raw_target: payload,
+                            raw_target: target.to_string(),
                             new_tab: ui.input(|i| i.modifiers.command),
                             open_in_split: false,
                         });
                     }
-                } else {
+                }
+                InlineSegment::Tag(name) => {
                     Frame::new()
                         .fill(Color32::from_rgba_unmultiplied(0x34, 0xD3, 0x99, 24))
                         .corner_radius(RADIUS_PILL)
                         .inner_margin(Margin::symmetric(5, 1))
                         .show(ui, |ui| {
                             ui.label(
-                                RichText::new(slice)
+                                RichText::new(format!("#{name}"))
                                     .font(FontId::new(FONT_MONO_SIZE, FontFamily::Monospace))
                                     .color(ACCENT_TAG),
                             );
                         });
                 }
-            }
-            cursor = range.end;
-        }
-        if cursor < line.len() {
-            if let Some(tail) = line.get(cursor..) {
-                ui.label(
-                    RichText::new(tail)
-                        .font(FontId::new(FONT_BODY_SIZE, FontFamily::Proportional))
-                        .color(TEXT_PRIMARY),
-                );
             }
         }
     });
@@ -1313,5 +2339,56 @@ mod tests {
         let job = build_markdown_layout_job(src, &snap);
         assert_eq!(job.text, src);
         assert!(job.sections.len() >= 6);
+    }
+
+    #[test]
+    fn parse_inline_segments_parses_all_styles_links_tags_and_escapes() {
+        let input = "Hi ***both*** **bold** *ital* ~~del~~ `code` [site](https://ex.com) [[Note|Alias]] #rust \\*lit";
+        let segs = parse_inline_segments(input);
+        assert!(segs.contains(&InlineSegment::BoldItalic("both")));
+        assert!(segs.contains(&InlineSegment::Bold("bold")));
+        assert!(segs.contains(&InlineSegment::Italic("ital")));
+        assert!(segs.contains(&InlineSegment::Strikethrough("del")));
+        assert!(segs.contains(&InlineSegment::Code("code")));
+        assert!(segs.contains(&InlineSegment::Link {
+            label: "site",
+            url: "https://ex.com",
+        }));
+        assert!(segs.contains(&InlineSegment::WikiLink {
+            target: "Note",
+            display: "Alias".to_string(),
+            is_embed: false,
+        }));
+        assert!(segs.contains(&InlineSegment::Tag("rust")));
+        assert!(segs.contains(&InlineSegment::Text("*")));
+    }
+
+    #[test]
+    fn toggle_checkbox_at_offset_handles_frontmatter_and_rejects_bad_offsets() {
+        let mut doc = "---\ntitle: Tasks\n---\r\n- [ ] First\r\n  - [X] Nested\r\n".to_string();
+        let parsed = parse_markdown(&doc);
+        let body_start = parsed.frontmatter.as_ref().map_or(0, |fm| fm.span.end);
+        let body = &doc[body_start..];
+        let lines = split_body_lines(body);
+
+        let first = parse_reading_list_item(lines[0].clean).expect("first task");
+        let (checked_1, rel_1) = first.task.expect("task 1");
+        assert!(!checked_1);
+        let offset_1 = body_start + lines[0].abs_start + rel_1;
+
+        let second = parse_reading_list_item(lines[1].clean).expect("second task");
+        let (checked_2, rel_2) = second.task.expect("task 2");
+        assert!(checked_2);
+        let offset_2 = body_start + lines[1].abs_start + rel_2;
+
+        assert!(toggle_checkbox_at_offset(&mut doc, offset_1));
+        assert!(doc.contains("- [x] First"));
+
+        assert!(toggle_checkbox_at_offset(&mut doc, offset_2));
+        assert!(doc.contains("  - [ ] Nested"));
+
+        // Invalid offset returns false without mutating
+        assert!(!toggle_checkbox_at_offset(&mut doc, 2));
+        assert!(!toggle_checkbox_at_offset(&mut doc, 9999));
     }
 }

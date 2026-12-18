@@ -23,3 +23,4 @@ desktop.ini
 .vscode/
 .idea/
 ./docs/stitch_properties.json
+.agents/mcp_config.json

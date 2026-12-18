@@ -6,7 +6,7 @@ use std::ops::Range;
 use crate::index::NoteId;
 use crate::parser::{
     find_matching_backticks, find_wikilink_close, has_valid_tag_boundary, is_closing_fence,
-    parse_opening_fence, scan_tag_body_len, try_parse_frontmatter, LineIter,
+    parse_markdown, parse_opening_fence, scan_tag_body_len, try_parse_frontmatter, LineIter,
 };
 
 const MAX_EXCERPT_CHARS: usize = 120;
@@ -152,6 +152,116 @@ pub fn convert_unlinked_mention(
     out.push_str(&replacement);
     out.push_str(&source_text[byte_range.end..]);
     Some(out)
+}
+
+/// Rewrites incoming `[[wikilinks]]` and `![[embeds]]` in `src_content` pointing to
+/// `old_rel_path`/`old_stem` so they target `new_rel_path`/`new_stem`.
+///
+/// Uses [`parse_markdown`] so YAML frontmatter, fenced code blocks, inline code spans,
+/// and escaped `\[[` are never mutated. Preserves `![[` embeds, `.md` suffixes, `#heading`
+/// anchors, and `|alias` text, and validates UTF-8 char boundaries before slicing.
+/// Returns `None` when no wikilinks changed.
+#[must_use]
+pub fn rewrite_wikilinks_for_rename(
+    src_content: &str,
+    old_rel_path: &str,
+    old_stem: &str,
+    new_rel_path: &str,
+    new_stem: &str,
+    new_stem_is_unique: bool,
+) -> Option<String> {
+    let parsed = parse_markdown(src_content);
+    if parsed.wikilinks.is_empty() {
+        return None;
+    }
+
+    let old_no_ext_lower = strip_md_lower(old_rel_path);
+    let old_stem_lower = old_stem.trim().to_lowercase();
+    let new_no_ext = strip_md_preserving_case(new_rel_path);
+
+    let mut out = String::with_capacity(src_content.len());
+    let mut cursor = 0usize;
+    let mut changed = false;
+
+    for wl in &parsed.wikilinks {
+        if wl.span.start < cursor
+            || wl.span.end > src_content.len()
+            || !src_content.is_char_boundary(wl.span.start)
+            || !src_content.is_char_boundary(wl.span.end)
+        {
+            continue;
+        }
+
+        let cleaned = wl.target.trim().replace('\\', "/");
+        let cleaned = cleaned.trim_start_matches("./");
+        if cleaned.is_empty() {
+            continue;
+        }
+
+        let had_slash = cleaned.contains('/');
+        let target_no_ext_lower = strip_md_lower(cleaned);
+        let matches = if had_slash {
+            target_no_ext_lower == old_no_ext_lower
+        } else {
+            target_no_ext_lower == old_no_ext_lower || target_no_ext_lower == old_stem_lower
+        };
+        if !matches {
+            continue;
+        }
+
+        let ext_suffix = if ends_with_md_ignore_case(cleaned) {
+            &cleaned[cleaned.len() - 3..]
+        } else {
+            ""
+        };
+
+        let base_target = if had_slash || !new_stem_is_unique {
+            new_no_ext
+        } else {
+            new_stem
+        };
+
+        out.push_str(&src_content[cursor..wl.span.start]);
+        out.push_str(if wl.is_embed { "![[" } else { "[[" });
+        out.push_str(base_target);
+        out.push_str(ext_suffix);
+        if let Some(h) = wl.heading {
+            out.push('#');
+            out.push_str(h);
+        }
+        if let Some(a) = wl.alias {
+            out.push('|');
+            out.push_str(a);
+        }
+        out.push_str("]]");
+
+        cursor = wl.span.end;
+        changed = true;
+    }
+
+    if !changed {
+        return None;
+    }
+    out.push_str(&src_content[cursor..]);
+    Some(out)
+}
+
+fn ends_with_md_ignore_case(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 3 && bytes[bytes.len() - 3..].eq_ignore_ascii_case(b".md")
+}
+
+fn strip_md_preserving_case(s: &str) -> &str {
+    if ends_with_md_ignore_case(s) {
+        &s[..s.len() - 3]
+    } else {
+        s
+    }
+}
+
+fn strip_md_lower(s: &str) -> String {
+    let lower = s.trim().to_lowercase();
+    lower.strip_suffix(".md").unwrap_or(&lower).to_string()
 }
 
 fn build_candidate_terms<'a>(
@@ -712,5 +822,55 @@ mod tests {
         assert!(convert_unlinked_mention("日a", 1..2, "a", "stem").is_none());
         let reversed = Range { start: 10, end: 5 };
         assert!(convert_unlinked_mention(src, reversed, "x", "stem").is_none());
+    }
+
+    #[test]
+    fn rewrite_wikilinks_for_rename_handles_exclusions_suffixes_disambiguation_and_utf8() {
+        let src = "---\nref: \"[[old]]\"\n---\n\
+            See [[old]], [[old.MD#Sec|Alias]], [[docs/old]], and ![[old#Clip]].\n\
+            Ignore `[[old]]`, \\[[old]], and [[#Local]].\n\
+            ```md\n[[old]]\n```\n";
+
+        let rewritten =
+            rewrite_wikilinks_for_rename(src, "docs/old.md", "old", "archive/new.md", "new", true)
+                .expect("should rewrite");
+
+        assert!(rewritten.contains("ref: \"[[old]]\""));
+        assert!(rewritten
+            .contains("See [[new]], [[new.MD#Sec|Alias]], [[archive/new]], and ![[new#Clip]]."));
+        assert!(rewritten.contains("Ignore `[[old]]`, \\[[old]], and [[#Local]]."));
+        assert!(rewritten.contains("```md\n[[old]]\n```"));
+
+        let disambiguated = rewrite_wikilinks_for_rename(
+            "Link [[old]]",
+            "docs/old.md",
+            "old",
+            "archive/new.md",
+            "new",
+            false,
+        )
+        .expect("should disambiguate");
+        assert_eq!(disambiguated, "Link [[archive/new]]");
+
+        let utf8 = rewrite_wikilinks_for_rename(
+            "See [[éab]] and [[日a#H1|Alias]].",
+            "éab.md",
+            "éab",
+            "folder/新a.md",
+            "新a",
+            true,
+        )
+        .expect("should rewrite multibyte stem");
+        assert_eq!(utf8, "See [[新a]] and [[日a#H1|Alias]].");
+
+        assert!(rewrite_wikilinks_for_rename(
+            "No matching [[other]] link",
+            "old.md",
+            "old",
+            "new.md",
+            "new",
+            true
+        )
+        .is_none());
     }
 }

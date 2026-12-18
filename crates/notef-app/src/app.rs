@@ -10,7 +10,7 @@ use egui::{
 };
 use notef_core::extract_notef_query_blocks;
 use notef_core::index::fnv1a_64;
-use notef_core::NoteId;
+use notef_core::{parse_markdown, NoteId};
 
 use crate::graph_sim::{GraphConfig, GraphSimulation};
 use crate::launch::{save_last_vault, LaunchTarget};
@@ -22,7 +22,9 @@ use crate::theme::{
 };
 use crate::views::editor::render_editor_pane;
 use crate::views::graph::render_graph_view;
+use crate::views::mcp_config::{render_mcp_config_modal, McpConfigState};
 use crate::views::quick_switcher::render_quick_switcher;
+use crate::views::table_editor::{render_table_editor_modal, TableEditorState};
 use crate::views::workspace::{
     render_banner, render_delete_confirm_modal, render_export_modal, render_icon_rail,
     render_inspector_panel, render_new_folder_modal, render_new_note_modal, render_status_bar,
@@ -58,6 +60,8 @@ pub struct NoteFApp {
     new_folder_prompt: NewFolderPromptState,
     delete_prompt: DeletePromptState,
     export_modal: ExportModalState,
+    table_editor: TableEditorState,
+    mcp_config: McpConfigState,
     graph_config: GraphConfig,
     graph_sim: GraphSimulation,
     banner: Option<(bool, String)>,
@@ -114,6 +118,8 @@ impl NoteFApp {
             new_folder_prompt: NewFolderPromptState::default(),
             delete_prompt: DeletePromptState::default(),
             export_modal: ExportModalState::default(),
+            table_editor: TableEditorState::default(),
+            mcp_config: McpConfigState::default(),
             graph_config: GraphConfig::default(),
             graph_sim: GraphSimulation::default(),
             banner: None,
@@ -447,6 +453,7 @@ impl NoteFApp {
             query_blocks: detail.query_blocks,
             query_request_id: 0,
             scroll_to_line: scroll_line,
+            cursor_char_idx: 0,
             layout_cache: None,
         };
 
@@ -508,6 +515,8 @@ impl NoteFApp {
             || self.new_folder_prompt.is_open
             || self.delete_prompt.is_open
             || self.export_modal.is_open
+            || self.table_editor.is_open
+            || self.mcp_config.is_open
             || self.explorer.inline_rename.is_some()
         {
             return;
@@ -932,6 +941,36 @@ impl NoteFApp {
                         self.focused_pane = pane;
                     }
                 }
+                UiAction::OpenTableBuilder {
+                    note_id,
+                    existing_table,
+                    insert_byte_offset,
+                } => {
+                    if let Some(table) = existing_table {
+                        self.table_editor.open_existing(note_id, table);
+                    } else {
+                        self.table_editor.open_new(note_id, insert_byte_offset);
+                    }
+                }
+                UiAction::ApplyTableEdit {
+                    note_id,
+                    formatted_markdown,
+                    replace_byte_range,
+                    insert_byte_offset,
+                } => {
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.note_id == note_id) {
+                        apply_table_edit_to_tab(
+                            tab,
+                            &formatted_markdown,
+                            replace_byte_range,
+                            insert_byte_offset,
+                        );
+                    }
+                }
+                UiAction::OpenMcpConfig => {
+                    let active_root = self.vault.as_ref().map(|v| v.vault_root.as_path());
+                    self.mcp_config.open(active_root);
+                }
             }
         }
     }
@@ -1076,6 +1115,80 @@ impl NoteFApp {
     }
 }
 
+fn apply_table_edit_to_tab(
+    tab: &mut OpenTab,
+    formatted_markdown: &str,
+    replace_byte_range: Option<std::ops::Range<usize>>,
+    insert_byte_offset: usize,
+) {
+    if let Some(range) = replace_byte_range {
+        if range.start <= range.end
+            && range.end <= tab.buffer.len()
+            && tab.buffer.is_char_boundary(range.start)
+            && tab.buffer.is_char_boundary(range.end)
+        {
+            let uses_crlf = tab.buffer[range.clone()].contains("\r\n");
+            let text = if uses_crlf {
+                formatted_markdown.replace('\n', "\r\n")
+            } else {
+                formatted_markdown.to_string()
+            };
+            tab.buffer.replace_range(range.clone(), &text);
+            tab.cursor_char_idx = tab.buffer[..range.start].chars().count();
+        }
+    } else {
+        let mut safe_pos = insert_byte_offset.min(tab.buffer.len());
+        while safe_pos > 0 && !tab.buffer.is_char_boundary(safe_pos) {
+            safe_pos -= 1;
+        }
+        let nl = if tab.buffer.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let table_text = if nl == "\r\n" {
+            formatted_markdown.replace('\n', "\r\n")
+        } else {
+            formatted_markdown.to_string()
+        };
+        let before = &tab.buffer[..safe_pos];
+        let after = &tab.buffer[safe_pos..];
+        let two_nl = format!("{nl}{nl}");
+        let prefix =
+            if before.is_empty() || before.ends_with("\n\n") || before.ends_with("\r\n\r\n") {
+                ""
+            } else if before.ends_with('\n') {
+                nl
+            } else {
+                two_nl.as_str()
+            };
+        let suffix =
+            if after.is_empty() || after.starts_with("\n\n") || after.starts_with("\r\n\r\n") {
+                ""
+            } else if after.starts_with('\n') || after.starts_with("\r\n") {
+                nl
+            } else {
+                two_nl.as_str()
+            };
+        let inserted = format!("{prefix}{table_text}{suffix}");
+        tab.buffer.insert_str(safe_pos, &inserted);
+        tab.cursor_char_idx = tab.buffer[..(safe_pos + prefix.len())].chars().count();
+    }
+
+    tab.layout_cache = None;
+    tab.dirty = fnv1a_64(tab.buffer.as_bytes()) != tab.saved_hash;
+    let parsed = parse_markdown(&tab.buffer);
+    tab.headings = parsed
+        .headings
+        .iter()
+        .map(|h| notef_core::OwnedHeading {
+            level: h.level,
+            text: h.text.to_string(),
+            line: h.line,
+        })
+        .collect();
+}
+
 fn tab_has_query_blocks(tab: &OpenTab) -> bool {
     !tab.query_blocks.is_empty()
         || (tab.buffer.contains("notef-query")
@@ -1095,6 +1208,8 @@ impl eframe::App for NoteFApp {
         render_new_folder_modal(&ctx, &mut self.new_folder_prompt, &mut actions);
         render_delete_confirm_modal(&ctx, &mut self.delete_prompt, &mut actions);
         render_export_modal(&ctx, &mut self.export_modal, &mut actions);
+        render_table_editor_modal(&ctx, &mut self.table_editor, &mut actions);
+        render_mcp_config_modal(&ctx, &mut self.mcp_config);
         self.handle_global_shortcuts(&ctx, &mut actions);
 
         if self.vault.is_none() {
@@ -1134,6 +1249,7 @@ impl eframe::App for NoteFApp {
                     self.center_mode,
                     self.split_content != SplitContent::None,
                     self.quick_switcher.is_open,
+                    self.mcp_config.is_open,
                     &mut actions,
                 );
             });
@@ -1653,6 +1769,7 @@ mod tests {
             query_blocks: Vec::new(),
             query_request_id: 0,
             scroll_to_line: None,
+            cursor_char_idx: 0,
             layout_cache: None,
         }
     }
@@ -1704,6 +1821,8 @@ mod tests {
             new_folder_prompt: NewFolderPromptState::default(),
             delete_prompt: DeletePromptState::default(),
             export_modal: ExportModalState::default(),
+            table_editor: TableEditorState::default(),
+            mcp_config: McpConfigState::default(),
             graph_config: GraphConfig::default(),
             graph_sim: GraphSimulation::default(),
             banner: None,
@@ -1859,5 +1978,38 @@ mod tests {
 
         drop(app);
         let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn mcp_config_modal_suppresses_global_shortcuts_when_open() {
+        let (mut app, _) = test_app_with_tabs(&[("a.md", false)]);
+        app.process_actions(vec![UiAction::OpenMcpConfig]);
+        assert!(app.mcp_config.is_open);
+
+        let ctx = Context::default();
+        let mut raw_input = egui::RawInput::default();
+        raw_input.events.push(egui::Event::Key {
+            key: Key::G,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        });
+        let mut actions = Vec::new();
+        let mut out = ctx.run_ui(raw_input.clone(), |_ui| {
+            app.handle_global_shortcuts(&ctx, &mut actions);
+        });
+        out.textures_delta.clear();
+        assert!(actions.is_empty());
+
+        app.mcp_config.is_open = false;
+        let mut out2 = ctx.run_ui(raw_input, |_ui| {
+            app.handle_global_shortcuts(&ctx, &mut actions);
+        });
+        out2.textures_delta.clear();
+        assert!(matches!(
+            actions.as_slice(),
+            [UiAction::SetCenterMode(CenterMode::Graph)]
+        ));
     }
 }
